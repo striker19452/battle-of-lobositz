@@ -273,19 +273,15 @@ button:focus-visible,
 
 .battlefield-column {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
   border-right: 1px solid var(--line);
 }
 
-.battlefield-column.has-engagement-rule {
-  grid-template-rows: auto auto minmax(0, 1fr);
-}
-
 .phase-bar {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 18px;
   min-height: 58px;
@@ -337,16 +333,9 @@ button:focus-visible,
   cursor: pointer;
 }
 
-.phase-switch button span {
-  color: var(--text-muted);
-  font-size: 0.62rem;
-  font-variant-numeric: tabular-nums;
-}
-
 .phase-switch button small {
-  display: none;
   color: var(--text-muted);
-  font-size: 0.58rem;
+  font-size: 0.68rem;
   font-variant-numeric: tabular-nums;
 }
 
@@ -355,22 +344,85 @@ button:focus-visible,
   color: var(--text);
 }
 
-.phase-switch button.is-active span {
-  color: var(--accent-strong);
-}
-
 .phase-switch button:disabled {
   cursor: not-allowed;
   opacity: 0.42;
 }
 
-.usage-counters {
+.phase-actions {
   display: flex;
-  justify-content: flex-end;
-  gap: 18px;
+  align-items: center;
+  gap: 8px;
+}
+
+.guide-toggle {
+  min-height: 40px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
   color: var(--text-muted);
-  font-size: 0.74rem;
-  font-variant-numeric: tabular-nums;
+  font-size: 0.78rem;
+  font-weight: 720;
+  cursor: pointer;
+}
+
+.guide-toggle:hover,
+.guide-toggle[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+.turn-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 60px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--shell-soft);
+}
+
+.turn-guide__copy strong {
+  color: var(--accent-strong);
+  font-size: 0.75rem;
+}
+
+.turn-guide__copy p {
+  max-width: 65ch;
+  margin: 2px 0 0;
+  color: var(--text);
+  font-size: 0.83rem;
+  line-height: 1.45;
+}
+
+.turn-guide .attack-button {
+  flex: 0 0 auto;
+  width: auto;
+  margin: 0;
+}
+
+.turn-guide .attack-button:not(:disabled) {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+  color: var(--ink);
+}
+
+.is-guided .end-turn-button:not(.is-guide-action):not(.is-armed) {
+  border-color: var(--line);
+  background: transparent;
+}
+
+.phase-bar .is-guide-action:not(:disabled):not(.is-armed) {
+  border-color: var(--accent-strong);
+  border-radius: 6px;
+  background: var(--accent-strong);
+  color: var(--ink);
+}
+
+.phase-bar .is-guide-action small {
+  color: inherit;
 }
 
 .end-turn-button,
@@ -398,6 +450,11 @@ button:focus-visible,
 .end-turn-button.is-armed {
   border-color: var(--danger);
   background: oklch(0.41 0.1 30);
+}
+
+.end-turn-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 
 .board-frame {
@@ -560,7 +617,13 @@ button:focus-visible,
   background: oklch(0.13 0.012 110 / 0.88);
 }
 
-.setup-mode-view,
+.setup-dialog.setup-dialog--start {
+  width: min(650px, calc(100vw - 24px));
+  height: fit-content;
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+}
+
 .setup-deployment-view {
   height: 100%;
   min-height: 0;
@@ -569,7 +632,6 @@ button:focus-visible,
 .setup-mode-view {
   display: flex;
   flex-direction: column;
-  overflow: auto;
 }
 
 .setup-dialog__header {
@@ -623,13 +685,74 @@ button:focus-visible,
   color: var(--text);
 }
 
-.setup-mode-view__intro {
-  max-width: 68ch;
+.quick-start {
+  display: grid;
+  justify-items: start;
+  gap: 14px;
+  padding: 22px 28px;
+}
+
+.quick-start p {
+  max-width: 58ch;
   margin: 0;
-  padding: 26px 28px 18px;
   color: var(--paper-muted);
-  font-size: 0.82rem;
+  font-size: 0.94rem;
   line-height: 1.6;
+}
+
+.quick-start__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.quick-start__actions button {
+  min-height: 44px;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.84rem;
+  font-weight: 730;
+  cursor: pointer;
+}
+
+.quick-start__actions button:first-child {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+  color: var(--ink);
+}
+
+.quick-start__actions button:hover {
+  border-color: var(--paper);
+}
+
+.quick-start .quick-start__note {
+  font-size: 0.78rem;
+}
+
+.setup-custom {
+  margin: 0 28px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.setup-custom summary {
+  padding: 12px 14px;
+  color: var(--text);
+  font-size: 0.85rem;
+  font-weight: 730;
+  cursor: pointer;
+}
+
+.setup-custom summary:hover {
+  background: var(--shell-raised);
+}
+
+.setup-custom summary:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: -2px;
 }
 
 .game-guide {
@@ -845,15 +968,14 @@ button:focus-visible,
 
 .setup-mode-list {
   display: grid;
-  padding-inline: 28px;
 }
 
 .setup-mode-list button {
   display: grid;
-  grid-template-columns: 42px minmax(150px, 0.42fr) minmax(0, 1fr);
+  grid-template-columns: minmax(110px, 0.4fr) minmax(0, 1fr);
   align-items: center;
   gap: 18px;
-  min-height: 92px;
+  min-height: 66px;
   padding: 16px 12px;
   border: 0;
   border-top: 1px solid var(--line);
@@ -875,13 +997,6 @@ button:focus-visible,
 .setup-mode-list button.is-selected {
   background: oklch(0.34 0.035 91);
   color: var(--text);
-}
-
-.setup-mode-list button > span {
-  color: var(--accent);
-  font-size: 0.68rem;
-  font-weight: 760;
-  font-variant-numeric: tabular-nums;
 }
 
 .setup-mode-list button strong {
@@ -1281,6 +1396,21 @@ button:focus-visible,
 
 .hex-hit.is-impassable:hover {
   fill: oklch(0.48 0.08 235 / 0.24);
+}
+
+.guided-hex polygon {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 2.5px;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 1.5px var(--ink)) drop-shadow(0 0 1px var(--ink));
+}
+
+.guided-hex polygon:last-child {
+  transform: scale(0.81);
+  transform-box: fill-box;
+  transform-origin: center;
 }
 
 .los-line {
@@ -2713,6 +2843,11 @@ button:focus-visible,
     border-radius: 0;
   }
 
+  .setup-dialog.setup-dialog--start {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+
   .setup-dialog__header {
     gap: 10px;
     padding: 13px 14px 12px;
@@ -2727,9 +2862,12 @@ button:focus-visible,
     padding-inline: 9px;
   }
 
-  .setup-mode-view__intro {
-    padding: 17px 14px 12px;
-    font-size: 0.75rem;
+  .quick-start {
+    padding: 17px 14px;
+  }
+
+  .setup-custom {
+    margin-inline: 14px;
   }
 
   .game-guide--setup {
@@ -2752,25 +2890,13 @@ button:focus-visible,
     border-left: 0;
   }
 
-  .setup-mode-list {
-    padding-inline: 14px;
-  }
-
   .setup-mode-list button {
-    grid-template-columns: 30px minmax(0, 1fr);
-    gap: 6px 10px;
-    min-height: 104px;
-    padding: 13px 8px;
-  }
-
-  .setup-mode-list button > span {
-    grid-row: 1 / span 2;
-    align-self: start;
-    padding-top: 3px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 3px;
+    padding: 10px 14px;
   }
 
   .setup-mode-list button small {
-    grid-column: 2;
     font-size: 0.7rem;
   }
 
@@ -2854,7 +2980,7 @@ button:focus-visible,
   }
 
   .command-bar {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
     gap: 10px;
     min-height: 62px;
     padding-block: 8px;
@@ -2866,12 +2992,10 @@ button:focus-visible,
 
   .title-lockup h1 {
     font-size: 1rem;
+    white-space: normal;
   }
 
   .turn-readout {
-    position: absolute;
-    top: 10px;
-    right: 126px;
     min-width: auto;
     padding: 0;
     border: 0;
@@ -2928,7 +3052,6 @@ button:focus-visible,
   }
 
   .phase-bar {
-    grid-template-columns: minmax(0, 1fr) auto;
     gap: 8px;
     min-height: 54px;
     padding: 5px 8px;
@@ -2942,17 +3065,19 @@ button:focus-visible,
   }
 
   .phase-switch button {
+    gap: 4px;
     min-height: 42px;
-    padding: 6px 10px;
+    padding: 6px 7px;
     font-size: 0.76rem;
   }
 
-  .usage-counters {
-    display: none;
+  .phase-actions {
+    gap: 4px;
   }
 
-  .phase-switch button small {
-    display: inline;
+  .guide-toggle {
+    padding-inline: 7px;
+    font-size: 0.72rem;
   }
 
   .end-turn-button {
@@ -2960,6 +3085,15 @@ button:focus-visible,
     min-height: 40px;
     padding: 6px 9px;
     font-size: 0.67rem;
+  }
+
+  .turn-guide {
+    gap: 8px;
+    padding: 7px 10px;
+  }
+
+  .turn-guide__copy p {
+    font-size: 0.77rem;
   }
 
   .zoom-controls {

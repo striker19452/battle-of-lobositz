@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { DEFAULT_GAME_OPTIONS } from "../game/scenario";
 import {
   createDeploymentState,
   deploymentComplete,
@@ -28,7 +29,8 @@ interface SetupDialogProps {
   onStart: (
     mode: SetupMode,
     units: Unit[] | undefined,
-    options: GameOptions
+    options: GameOptions,
+    guided?: boolean
   ) => void;
 }
 
@@ -42,8 +44,12 @@ export function SetupDialog({
   onStart
 }: SetupDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const guidedStartRef = useRef<HTMLButtonElement>(null);
+  const [customOpen, setCustomOpen] = useState(false);
   const [selectedMode, setSelectedMode] = useState<SetupMode>("random");
-  const [prussianMustEngage, setPrussianMustEngage] = useState(true);
+  const [prussianMustEngage, setPrussianMustEngage] = useState(
+    DEFAULT_GAME_OPTIONS.prussianMustEngage
+  );
   const [deployment, setDeployment] = useState<DeploymentState | null>(null);
   const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
 
@@ -51,6 +57,7 @@ export function SetupDialog({
     const dialog = dialogRef.current;
     if (!dialog) return;
     dialog.showModal();
+    guidedStartRef.current?.focus({ preventScroll: true });
     return () => {
       if (dialog.open) dialog.close();
     };
@@ -100,7 +107,7 @@ export function SetupDialog({
   return (
     <dialog
       ref={dialogRef}
-      className="setup-dialog"
+      className={`setup-dialog${deployment ? "" : " setup-dialog--start"}`}
       aria-labelledby="setup-title"
       onCancel={(event) => {
         event.preventDefault();
@@ -126,73 +133,79 @@ export function SetupDialog({
             </div>
           </header>
 
-          <p className="setup-mode-view__intro">
-            {translate(locale, "setup.intro")}
-          </p>
-
-          <GameGuide
-            locale={locale}
-            placement="setup"
-            initiallyOpen
-          />
-
-          <div className="setup-mode-list" role="radiogroup">
-            {MODES.map((mode, index) => (
+          <section className="quick-start">
+            <p>{translate(locale, "setup.quickIntro")}</p>
+            <div className="quick-start__actions">
               <button
-                key={mode}
                 type="button"
-                role="radio"
-                aria-checked={selectedMode === mode}
-                className={selectedMode === mode ? "is-selected" : ""}
-                onClick={() => setSelectedMode(mode)}
+                ref={guidedStartRef}
+                onClick={() => onStart("random", undefined, DEFAULT_GAME_OPTIONS, true)}
               >
-                <span>{String(index + 1).padStart(2, "0")}</span>
-                <strong>{translate(locale, `setup.mode.${mode}`)}</strong>
-                <small>{translate(locale, `setup.mode.${mode}.description`)}</small>
+                {translate(locale, "setup.guidedStart")}
               </button>
-            ))}
-          </div>
-
-          <section
-            className="setup-rules"
-            aria-labelledby="setup-rules-title"
-          >
-            <h3 id="setup-rules-title">
-              {translate(locale, "setup.rules")}
-            </h3>
-            <label>
-              <input
-                type="checkbox"
-                checked={prussianMustEngage}
-                onChange={(event) =>
-                  setPrussianMustEngage(event.currentTarget.checked)
-                }
-              />
-              <span>
-                <strong>
-                  {translate(locale, "setup.rule.prussianEngagement")}
-                </strong>
-                <small>
-                  {translate(
-                    locale,
-                    "setup.rule.prussianEngagement.description"
-                  )}
-                </small>
-              </span>
-            </label>
+              <button
+                type="button"
+                onClick={() => onStart("random", undefined, DEFAULT_GAME_OPTIONS)}
+              >
+                {translate(locale, "setup.quickStart")}
+              </button>
+            </div>
+            <p className="quick-start__note">{translate(locale, "setup.quickNote")}</p>
           </section>
 
-          <footer className="setup-mode-view__footer">
-            <p>{translate(locale, `setup.mode.${selectedMode}.rule`)}</p>
-            <button type="button" onClick={begin}>
-              {translate(
-                locale,
-                selectedMode === "random"
-                  ? "setup.startRandom"
-                  : "setup.beginPlacement"
-              )}
-            </button>
-          </footer>
+          <details
+            className="setup-custom"
+            open={customOpen}
+            onToggle={(event) => setCustomOpen(event.currentTarget.open)}
+          >
+            <summary>{translate(locale, "setup.custom")}</summary>
+            <div
+              className="setup-mode-list"
+              role="radiogroup"
+              aria-label={translate(locale, "setup.custom")}
+            >
+              {MODES.map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  role="radio"
+                  aria-checked={selectedMode === mode}
+                  className={selectedMode === mode ? "is-selected" : ""}
+                  onClick={() => setSelectedMode(mode)}
+                >
+                  <strong>{translate(locale, `setup.mode.${mode}`)}</strong>
+                  <small>{translate(locale, `setup.mode.${mode}.description`)}</small>
+                </button>
+              ))}
+            </div>
+
+            <section className="setup-rules" aria-labelledby="setup-rules-title">
+              <h3 id="setup-rules-title">{translate(locale, "setup.rules")}</h3>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={prussianMustEngage}
+                  onChange={(event) => setPrussianMustEngage(event.currentTarget.checked)}
+                />
+                <span>
+                  <strong>{translate(locale, "setup.rule.prussianEngagement")}</strong>
+                  <small>{translate(locale, "setup.rule.prussianEngagement.description")}</small>
+                </span>
+              </label>
+            </section>
+
+            <footer className="setup-mode-view__footer">
+              <p>{translate(locale, `setup.mode.${selectedMode}.rule`)}</p>
+              <button type="button" onClick={begin}>
+                {translate(
+                  locale,
+                  selectedMode === "random" ? "setup.startRandom" : "setup.beginPlacement"
+                )}
+              </button>
+            </footer>
+          </details>
+
+          <GameGuide locale={locale} placement="setup" />
         </div>
       ) : (
         <div className="setup-deployment-view">

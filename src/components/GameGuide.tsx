@@ -1,29 +1,17 @@
-import { useState } from "react";
 import type { Locale } from "../game/types";
 import { translate } from "../i18n";
 
 interface GameGuideProps {
   locale: Locale;
   placement: "setup" | "sidebar";
-  initiallyOpen?: boolean;
 }
 
 const TURN_STEPS = ["move", "attack", "end"] as const;
 const KEY_RULES = ["zoc", "terrain", "combat", "ranged"] as const;
 
-export function GameGuide({
-  locale,
-  placement,
-  initiallyOpen = false
-}: GameGuideProps) {
-  const [open, setOpen] = useState(initiallyOpen);
-
+export function GameGuide({ locale, placement }: GameGuideProps) {
   return (
-    <details
-      className={`game-guide game-guide--${placement}`}
-      open={open}
-      onToggle={(event) => setOpen(event.currentTarget.open)}
-    >
+    <details className={`game-guide game-guide--${placement}`}>
       <summary>
         <span>
           <small>{translate(locale, "guide.eyebrow")}</small>

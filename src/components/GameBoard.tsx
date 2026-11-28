@@ -54,6 +54,7 @@ interface GameBoardProps {
   selectedUnitIds: string[];
   targetUnitId: string | null;
   inspectedHexId: HexId | null;
+  guidedHexId?: HexId;
   legalMoves: Set<HexId>;
   lineOfSights: LineOfSightResult[];
   retreatOrigin: HexId | null;
@@ -288,6 +289,7 @@ export function GameBoard({
   selectedUnitIds,
   targetUnitId,
   inspectedHexId,
+  guidedHexId,
   legalMoves,
   lineOfSights,
   retreatOrigin,
@@ -332,6 +334,27 @@ export function GameBoard({
   }, []);
 
   const targetUnit = units.find((unit) => unit.id === targetUnitId);
+  const guidedCell = guidedHexId ? BOARD_BY_ID.get(guidedHexId) : undefined;
+
+  useEffect(() => {
+    if (!guidedCell) return;
+    const { x, y } = guidedCell.center;
+    const center = landscape ? { x: MAP_HEIGHT - y, y: x } : { x, y };
+    setCamera((current) => {
+      const insetX = current.width * 0.08;
+      const insetY = current.height * 0.08;
+      if (
+        center.x >= current.x + insetX && center.x <= current.x + current.width - insetX &&
+        center.y >= current.y + insetY && center.y <= current.y + current.height - insetY
+      ) return current;
+      return clampCamera({
+        ...current,
+        x: center.x - current.width / 2,
+        y: center.y - current.height / 2
+      }, landscape);
+    });
+  }, [guidedCell, landscape]);
+
   const blockerSet = useMemo(
     () =>
       new Set(
@@ -560,6 +583,8 @@ export function GameBoard({
                       : pursuitCandidate
                         ? `, ${translate(locale, "pursuit.choose")}`
                         : ""
+              }${cell.victory ? `, ${translate(locale, "terrain.objective")}` : ""}${
+                cell.id === guidedHexId ? `, ${translate(locale, "onboarding.suggestedHex")}` : ""
               }`;
 
               return (
@@ -570,6 +595,7 @@ export function GameBoard({
                   role="button"
                   tabIndex={0}
                   data-hex-id={cell.id}
+                  data-guided={cell.id === guidedHexId || undefined}
                   aria-label={label}
                   aria-pressed={
                     cell.id === inspectedHexId ||
@@ -624,6 +650,12 @@ export function GameBoard({
               />
             ))}
           </g>
+          {guidedCell && (
+            <g className="guided-hex" aria-hidden="true" pointerEvents="none">
+              <polygon points={hexPolygonPoints(guidedCell.center)} />
+              <polygon points={hexPolygonPoints(guidedCell.center)} />
+            </g>
+          )}
         </g>
       </svg>
 
