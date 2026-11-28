@@ -11,6 +11,7 @@ import { PursuitPanel } from "./components/PursuitPanel";
 import { RetreatPanel } from "./components/RetreatPanel";
 import { SetupDialog } from "./components/SetupDialog";
 import { VictoryPanel } from "./components/VictoryPanel";
+import { getTurnGuidance } from "./game/guidance";
 import { getNeighborIds } from "./game/hex";
 import { BOARD_BY_ID } from "./game/scenario";
 import {
@@ -42,6 +43,7 @@ import { useBackgroundMusic } from "./audio/useBackgroundMusic";
 
 const SAVE_KEY = "lobositz-game-v2";
 const MANUAL_SAVE_KEY = "lobositz-manual-save-v1";
+const TURN_GUIDE_KEY = "lobositz-turn-guide-v1";
 
 interface ManualSave {
   version: 1;
@@ -175,6 +177,10 @@ export default function App() {
   const [setupFlow, setSetupFlow] = useState<
     "required" | "optional" | null
   >(() => (readAutoSavedState() ? null : "required"));
+  const [guideEnabled, setGuideEnabled] = useState(
+    () => localStorage.getItem(TURN_GUIDE_KEY) === "on"
+  );
+  const [justHandedOff, setJustHandedOff] = useState(false);
   const endTurnTimer = useRef<number | null>(null);
   const diceTimer = useRef<number | null>(null);
   const loadTimer = useRef<number | null>(null);
@@ -205,6 +211,10 @@ export default function App() {
     if (setupFlow === "required") return;
     localStorage.setItem(SAVE_KEY, JSON.stringify(state));
   }, [setupFlow, state]);
+
+  useEffect(() => {
+    localStorage.setItem(TURN_GUIDE_KEY, guideEnabled ? "on" : "off");
+  }, [guideEnabled]);
 
   useEffect(() => {
     if (state.winner) setVictoryVisible(true);
@@ -290,14 +300,6 @@ export default function App() {
     },
     []
   );
-
-  useEffect(() => {
-    if (!targetUnitId || selectedUnitIds.length === 0) return;
-    const frame = window.requestAnimationFrame(() => {
-      rulingRef.current?.scrollIntoView({ block: "nearest", behavior: "auto" });
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [selectedUnitIds.length, targetUnitId]);
 
   useEffect(() => {
     if (diceRoll?.phase !== "rolling") return;
@@ -435,10 +437,34 @@ export default function App() {
         : null,
     [selectedUnitIds, state, targetUnitId]
   );
+  const canRoll = attackValidation?.legal ?? false;
+  const guidance = useMemo(() => {
+    if (!guideEnabled || setupFlow || state.winner) return null;
+    return getTurnGuidance(state, {
+      selectedUnitIds,
+      canRoll,
+      isRolling,
+      endTurnArmed,
+      justHandedOff
+    });
+  },
+    [guideEnabled, setupFlow, state, selectedUnitIds, canRoll, isRolling, endTurnArmed, justHandedOff]
+  );
+  const guideShowsAttackButton = guidance?.action === "roll" || guidance?.hint === "rolling";
+
+  useEffect(() => {
+    if (!targetUnitId || selectedUnitIds.length === 0 || guideShowsAttackButton) return;
+    const frame = window.requestAnimationFrame(() => {
+      rulingRef.current?.scrollIntoView({ block: "nearest", behavior: "auto" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [guideShowsAttackButton, selectedUnitIds.length, targetUnitId]);
 
   function activateHex(hexId: HexId) {
     setInspectedHexId(hexId);
     if (isRolling || state.winner) return;
+    setJustHandedOff(false);
+    setEndTurnArmed(false);
     const occupyingUnit = getUnitAt(state, hexId);
 
     if (pendingRetreat) {
@@ -483,6 +509,7 @@ export default function App() {
 
     if (state.phase === "move" && legalMoves.has(hexId)) {
       dispatch({ type: "move", unitId: selectedUnit.id, destination: hexId });
+      if (guideEnabled) setSelectedUnitIds([]);
       setTargetUnitId(null);
       return;
     }
@@ -541,12 +568,16 @@ export default function App() {
     if (!endTurnArmed) {
       setEndTurnArmed(true);
       if (endTurnTimer.current) window.clearTimeout(endTurnTimer.current);
-      endTurnTimer.current = window.setTimeout(() => setEndTurnArmed(false), 3500);
+      if (!guideEnabled) {
+        endTurnTimer.current = window.setTimeout(() => setEndTurnArmed(false), 3500);
+      }
       return;
     }
     if (endTurnTimer.current) window.clearTimeout(endTurnTimer.current);
+    setEndTurnArmed(false);
     setDiceRoll(null);
     setCombatReport(null);
+    setJustHandedOff(guideEnabled);
     dispatch({ type: "endTurn" });
   }
 
@@ -555,6 +586,7 @@ export default function App() {
     setTargetUnitId(null);
     setInspectedHexId(null);
     setEndTurnArmed(false);
+    setJustHandedOff(false);
     setDiceRoll(null);
     setCombatReport(null);
   }
@@ -562,7 +594,8 @@ export default function App() {
   function startNewGame(
     mode: SetupMode,
     units: Unit[] | undefined,
-    options: GameOptions
+    options: GameOptions,
+    guided = false
   ) {
     if (mode !== "random" && units?.length !== 28) return;
     backgroundMusic.restart();
@@ -573,6 +606,7 @@ export default function App() {
     const nextState = applyStartOfTurnRules(initialState);
     dispatch({ type: "load", state: nextState });
     clearTransientUi();
+    setGuideEnabled(guided);
     setVictoryVisible(false);
     setSetupFlow(null);
   }
@@ -662,11 +696,7 @@ export default function App() {
     }
 
     dispatch({ type: "load", state: savedGame.state });
-    setSelectedUnitIds([]);
-    setTargetUnitId(null);
-    setEndTurnArmed(false);
-    setDiceRoll(null);
-    setCombatReport(null);
+    clearTransientUi();
     setManualSave(savedGame);
     setSaveNotice("loaded");
     setLoadArmed(false);
@@ -681,6 +711,17 @@ export default function App() {
       }).format(new Date(manualSave.savedAt))
     : null;
 
+  const movementRuling = selectedUnit && state.phase === "move"
+    ? (legalMoves.size > 0
+      ? "panel.move.destinations"
+      : state.movedThisTurn.includes(selectedUnit.id)
+        ? "panel.move.alreadyMoved"
+        : state.movedThisTurn.length >= 3
+          ? "panel.move.limit"
+          : selectedUnit.status === "disordered"
+            ? "panel.move.disordered"
+            : "panel.move.blocked")
+    : null;
   const rulingText = attackValidation
     ? translate(locale, attackValidation.key, {
         attack: attackValidation.attackFactor,
@@ -688,11 +729,26 @@ export default function App() {
           ...attackValidation.lineOfSights.map((lineOfSight) => lineOfSight.distance)
         )
       })
-    : selectedUnit && state.phase === "move"
-      ? locale === "zh-CN"
-        ? `可到达 ${legalMoves.size} 个格子。`
-        : `${legalMoves.size} legal destination${legalMoves.size === 1 ? "" : "s"}.`
+    : movementRuling
+      ? translate(locale, movementRuling, { count: legalMoves.size })
       : null;
+  const attackLabel = isRolling
+    ? "dice.rolling"
+    : guideShowsAttackButton
+      ? "onboarding.rollButton"
+      : canRoll
+        ? selectedUnits.length === 2 ? "panel.combinedAttack" : "panel.attack"
+        : "panel.attackUnavailable";
+  const attackButton = targetUnit && selectedUnit ? (
+    <button
+      type="button"
+      className="attack-button"
+      disabled={!canRoll || isRolling}
+      onClick={performAttack}
+    >
+      {translate(locale, attackLabel, { attack: attackValidation?.attackFactor ?? 0 })}
+    </button>
+  ) : null;
 
   return (
     <div className="app-shell">
@@ -746,18 +802,18 @@ export default function App() {
       </header>
 
       <main className="game-layout">
-        <div
-          className={`battlefield-column ${
-            state.prussianEngagementRequired ? "has-engagement-rule" : ""
-          }`}
-        >
-          <nav className="phase-bar" aria-label={translate(locale, "panel.rules")}>
+        <div className={`battlefield-column${guidance ? " is-guided" : ""}`}>
+          <nav className="phase-bar" aria-label={translate(locale, "phase.actions")}>
             <div className="phase-switch">
               {(["move", "attack"] as const).map((phase) => (
                 <button
                   key={phase}
                   type="button"
-                  className={state.phase === phase ? "is-active" : ""}
+                  className={[
+                    state.phase === phase ? "is-active" : "",
+                    phase === "attack" && guidance?.action === "attackPhase" ? "is-guide-action" : ""
+                  ].join(" ")}
+                  aria-pressed={state.phase === phase}
                   disabled={
                     isRolling ||
                     decisionPending ||
@@ -768,13 +824,14 @@ export default function App() {
                   }
                   onClick={() => {
                     dispatch({ type: "setPhase", phase });
+                    setJustHandedOff(false);
+                    setEndTurnArmed(false);
                     setSelectedUnitIds([]);
                     setTargetUnitId(null);
                     setDiceRoll(null);
                     setCombatReport(null);
                   }}
                 >
-                  <span>{phase === "move" ? "01" : "02"}</span>
                   {translate(locale, `phase.${phase}`)}
                   <small>
                     {phase === "move"
@@ -784,35 +841,59 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <div className="usage-counters">
-              <span>{translate(locale, "counter.moves", { used: state.movedThisTurn.length })}</span>
-              <span>{translate(locale, "counter.attacks", { used: state.attackedThisTurn.length })}</span>
+            <div className="phase-actions">
+              {!state.winner && (
+                <button
+                  type="button"
+                  className="guide-toggle"
+                  aria-expanded={guideEnabled}
+                  aria-controls="turn-guidance"
+                  onClick={() => {
+                    setGuideEnabled(!guideEnabled);
+                    setJustHandedOff(false);
+                    setEndTurnArmed(false);
+                  }}
+                >
+                  {translate(locale, "onboarding.toggle")}
+                </button>
+              )}
+              <button
+                type="button"
+                className={`end-turn-button ${endTurnArmed ? "is-armed" : ""} ${guidance?.action === "end" ? "is-guide-action" : ""}`}
+                disabled={
+                  isRolling ||
+                  decisionPending ||
+                  Boolean(state.winner) ||
+                  state.prussianEngagementRequired
+                }
+                onClick={armOrEndTurn}
+              >
+                {translate(locale, endTurnArmed ? "turn.confirm" : "turn.end")}
+              </button>
             </div>
-            <button
-              type="button"
-              className={`end-turn-button ${endTurnArmed ? "is-armed" : ""}`}
-              disabled={
-                isRolling ||
-                decisionPending ||
-                Boolean(state.winner) ||
-                state.prussianEngagementRequired
-              }
-              onClick={armOrEndTurn}
-            >
-              {translate(locale, endTurnArmed ? "turn.confirm" : "turn.end")}
-            </button>
           </nav>
 
-          {state.prussianEngagementRequired && (
-            <div
-              className="engagement-rule-notice"
-              role="alert"
-              aria-live="assertive"
-            >
-              <strong>{translate(locale, "engagement.required.title")}</strong>
-              <span>{translate(locale, "engagement.required.body")}</span>
+          <div>
+            <div id="turn-guidance" hidden={!guidance}>
+              {guidance && (
+                <div className="turn-guide">
+                  <div className="turn-guide__copy" role="status">
+                    <strong>{translate(locale, `onboarding.step.${guidance.step}`)}</strong>
+                    <p>{translate(locale, `onboarding.hint.${guidance.hint}`, {
+                      side: localizedSide(locale, state.activeSide)
+                    })}</p>
+                  </div>
+                  {guideShowsAttackButton && attackButton}
+                </div>
+              )}
             </div>
-          )}
+            {!guidance && state.prussianEngagementRequired && (
+              <div className="engagement-rule-notice" role="alert">
+                <strong>{translate(locale, "engagement.required.title")}</strong>
+                <span>{translate(locale, "engagement.required.body")}</span>
+              </div>
+            )}
+          </div>
 
           <GameBoard
             locale={locale}
@@ -823,6 +904,7 @@ export default function App() {
             selectedUnitIds={selectedUnitIds}
             targetUnitId={targetUnitId}
             inspectedHexId={inspectedHexId}
+            guidedHexId={guidance?.hexId}
             legalMoves={legalMoves}
             lineOfSights={attackValidation?.lineOfSights ?? []}
             retreatOrigin={pendingRetreat?.origin ?? null}
@@ -968,26 +1050,7 @@ export default function App() {
               >
                 <h2>{translate(locale, "panel.rules")}</h2>
                 <p>{rulingText}</p>
-                {targetUnit && (
-                  <button
-                    type="button"
-                    className="attack-button"
-                    disabled={!attackValidation?.legal || isRolling}
-                    onClick={performAttack}
-                  >
-                    {isRolling
-                      ? translate(locale, "dice.rolling")
-                      : translate(
-                          locale,
-                          attackValidation?.legal
-                            ? selectedUnits.length === 2
-                              ? "panel.combinedAttack"
-                              : "panel.attack"
-                            : "panel.attackUnavailable",
-                          { attack: attackValidation?.attackFactor ?? 0 }
-                        )}
-                  </button>
-                )}
+                {!guideShowsAttackButton && attackButton}
               </section>
             </>
           ) : inspectedUnit ? (
@@ -1014,7 +1077,9 @@ export default function App() {
             <section className="empty-selection">
               <div className="empty-selection__hex" aria-hidden="true">⌬</div>
               <h2>{translate(locale, "panel.noSelection")}</h2>
-              <p>{translate(locale, "panel.noSelectionBody")}</p>
+              <p>{translate(locale, `panel.noSelection.${state.phase}`, {
+                side: localizedSide(locale, state.activeSide)
+              })}</p>
             </section>
           )}
 

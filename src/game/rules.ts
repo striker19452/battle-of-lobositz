@@ -428,21 +428,15 @@ function prussianEngagementSatisfied(units: Unit[]): boolean {
   );
 }
 
+export function getPrussianEngagementMoves(state: GameState, unit: Unit): HexId[] {
+  if (unit.side !== "prussian") return [];
+  return [...getLegalMoves(state, unit.id)].filter((destination) =>
+    unitHasEnemyWithinAttackRange({ ...unit, hexId: destination }, state.units)
+  );
+}
+
 function canFulfillPrussianEngagement(state: GameState): boolean {
-  return state.units.some((unit) => {
-    if (unit.side !== "prussian" || !unit.hexId) return false;
-    return [...getLegalMoves(state, unit.id)].some((destination) => {
-      const movedUnits = state.units.map((candidate) =>
-        candidate.id === unit.id
-          ? { ...candidate, hexId: destination }
-          : candidate
-      );
-      return unitHasEnemyWithinAttackRange(
-        movedUnits.find((candidate) => candidate.id === unit.id)!,
-        movedUnits
-      );
-    });
-  });
+  return state.units.some((unit) => getPrussianEngagementMoves(state, unit).length > 0);
 }
 
 export function applyStartOfTurnRules(state: GameState): GameState {
