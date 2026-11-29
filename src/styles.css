@@ -3065,10 +3065,15 @@ button:focus-visible,
   }
 
   .phase-switch button {
-    gap: 4px;
+    display: grid;
+    align-content: center;
+    justify-items: start;
+    gap: 2px;
     min-height: 42px;
     padding: 6px 7px;
     font-size: 0.76rem;
+    line-height: 1.2;
+    text-align: left;
   }
 
   .phase-actions {
