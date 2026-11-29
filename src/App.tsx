@@ -832,7 +832,7 @@ export default function App() {
                     setCombatReport(null);
                   }}
                 >
-                  {translate(locale, `phase.${phase}`)}
+                  <span>{translate(locale, `phase.${phase}`)}</span>
                   <small>
                     {phase === "move"
                       ? `${state.movedThisTurn.length}/3`
