@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,6 +22,7 @@ import type {
   UnitKind
 } from "../game/types";
 import { translate } from "../i18n";
+import { AttackImpact, useAttackAnimationCompletion, type AttackImpactState } from "./AttackImpact";
 
 interface Camera {
   x: number;
@@ -32,6 +34,12 @@ interface Camera {
 interface Point {
   x: number;
   y: number;
+}
+
+export interface CounterMoveAnimation {
+  path: readonly HexId[];
+  keepPreview: boolean;
+  onComplete: () => void;
 }
 
 interface DragStart {
@@ -48,14 +56,18 @@ interface PinchStart {
 interface GameBoardProps {
   locale: Locale;
   units: Unit[];
+  unitLayerKey?: number;
+  unitMoveAnimations?: ReadonlyMap<string, CounterMoveAnimation>;
   activeSide: Unit["side"];
   movedUnitIds: string[];
   attackedUnitIds: string[];
   selectedUnitIds: string[];
   targetUnitId: string | null;
+  attackImpact?: AttackImpactState | null;
   inspectedHexId: HexId | null;
   guidedHexId?: HexId;
-  legalMoves: Set<HexId>;
+  legalMoves?: ReadonlySet<HexId>;
+  legalMovePaths?: ReadonlyMap<HexId, readonly HexId[]>;
   lineOfSights: LineOfSightResult[];
   retreatOrigin: HexId | null;
   retreatDestinations: HexId[];
@@ -64,13 +76,50 @@ interface GameBoardProps {
   pursuitUnitIds: string[];
   selectedPursuitUnitId: string | null;
   helpText?: string;
-  onHexActivate: (id: HexId) => void;
+  onHexActivate: (id: HexId, keepMovePreview?: boolean) => void;
 }
 
 const LANDSCAPE_BOARD_QUERY =
   "(hover: hover) and (pointer: fine) and (min-width: 700px), " +
   "(orientation: landscape) and (min-width: 700px) and (min-height: 500px)";
+const TAP_DISTANCE = 5;
 const COUNTER_SCALE = 1.42;
+const COUNTER_STEP_DURATION = 190;
+const OBJECTIVE_CELLS = BOARD_CELLS.filter((cell) => cell.victory);
+
+function counterTransform({ x, y }: Point): string {
+  const scaledCenter = 42 * COUNTER_SCALE;
+  return `matrix(${COUNTER_SCALE}, 0, 0, ${COUNTER_SCALE}, ${x - scaledCenter}, ${y - scaledCenter})`;
+}
+
+function pointerHexId(target: EventTarget): HexId | null {
+  const hit = (target as Element).closest?.(".hex-hit");
+  const id = hit?.getAttribute("data-hex-id") as HexId | null | undefined;
+  return id && BOARD_BY_ID.has(id) ? id : null;
+}
+
+function MovePreview({ path, showDestinationBorder = false }: {
+  path: readonly HexId[];
+  showDestinationBorder?: boolean;
+}) {
+  const centers = path.map((id) => BOARD_BY_ID.get(id)!.center);
+  const points = centers.map(({ x, y }) => `${x},${y}`).join(" ");
+  const destination = centers[centers.length - 1];
+
+  return (
+    <g className="move-preview" aria-hidden="true" pointerEvents="none">
+      {showDestinationBorder && (
+        <polygon className="move-preview__border" points={hexPolygonPoints(destination)} />
+      )}
+      <polyline className="move-preview__outline" points={points} />
+      <polyline className="move-preview__line" points={points} />
+      {centers.slice(1, -1).map(({ x, y }) => (
+        <circle key={`${x},${y}`} className="move-preview__waypoint" cx={x} cy={y} r="10" />
+      ))}
+      <circle className="move-preview__destination" cx={destination.x} cy={destination.y} r="17" />
+    </g>
+  );
+}
 
 function prefersLandscapeBoard(): boolean {
   return (
@@ -173,6 +222,8 @@ function Counter({
   retreating,
   pursuitCandidate,
   pursuitSelected,
+  attackImpact,
+  moveAnimation,
   landscape
 }: {
   locale: Locale;
@@ -185,20 +236,52 @@ function Counter({
   retreating: boolean;
   pursuitCandidate: boolean;
   pursuitSelected: boolean;
+  attackImpact: AttackImpactState | null;
+  moveAnimation?: CounterMoveAnimation;
   landscape: boolean;
 }) {
+  const fading = attackImpact?.phase === "fade";
+  const counterRef = useAttackAnimationCompletion(fading ? attackImpact.onComplete : undefined);
+  const movingToDestination = moveAnimation !== undefined && moveAnimation.path.at(-1) === unit.hexId;
+  const followsRoute = movingToDestination && moveAnimation.path.length > 2;
+
+  useLayoutEffect(() => {
+    if (!moveAnimation) return;
+    const counter = counterRef.current;
+    if (!movingToDestination || !counter || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      moveAnimation.onComplete();
+      return;
+    }
+
+    const playback = followsRoute
+      ? counter.animate?.(moveAnimation.path.map((hexId) => ({
+          transform: counterTransform(BOARD_BY_ID.get(hexId)!.center),
+          easing: "ease-in-out"
+        })), { duration: (moveAnimation.path.length - 1) * COUNTER_STEP_DURATION })
+      : counter.getAnimations?.().find((animation) =>
+          "transitionProperty" in animation && animation.transitionProperty === "transform"
+        );
+    if (!playback) {
+      moveAnimation.onComplete();
+      return;
+    }
+    let active = true;
+    const finish = () => {
+      if (active) moveAnimation.onComplete();
+    };
+    void playback.finished.then(finish, finish);
+    return () => {
+      active = false;
+      playback.cancel();
+    };
+  }, [counterRef, followsRoute, moveAnimation, movingToDestination]);
+
   if (!unit.hexId) return null;
   const cell = BOARD_BY_ID.get(unit.hexId);
   if (!cell) return null;
   const landscapeRotation = landscape ? -90 : 0;
   const counterRotation =
     landscapeRotation + (unit.status === "disordered" ? 90 : 0);
-  const transform = [
-    `translate(${cell.center.x - 42} ${cell.center.y - 42})`,
-    "translate(42 42)",
-    `scale(${COUNTER_SCALE})`,
-    "translate(-42 -42)"
-  ].join(" ");
   const actionMarkers = [
     moved
       ? {
@@ -216,6 +299,7 @@ function Counter({
 
   return (
     <g
+      ref={counterRef}
       className={[
         "counter",
         `counter--${unit.side}`,
@@ -225,9 +309,11 @@ function Counter({
         pursuitCandidate ? "is-pursuit-candidate" : "",
         pursuitSelected ? "is-pursuit-selected" : "",
         active ? "is-active-side" : "",
-        unit.status === "disordered" ? "is-disordered" : ""
+        unit.status === "disordered" ? "is-disordered" : "",
+        fading ? "is-fading" : "",
+        followsRoute ? "is-following-route" : ""
       ].join(" ")}
-      transform={transform}
+      transform={counterTransform(cell.center)}
       pointerEvents="none"
       data-unit-id={unit.id}
       data-unit-kind={unit.kind}
@@ -276,6 +362,13 @@ function Counter({
           })}
         </g>
       )}
+      {attackImpact?.phase === "impact" && (
+        <AttackImpact
+          kind={attackImpact.kind}
+          rotation={landscapeRotation}
+          onComplete={attackImpact.onComplete}
+        />
+      )}
     </g>
   );
 }
@@ -283,14 +376,18 @@ function Counter({
 export function GameBoard({
   locale,
   units,
+  unitLayerKey,
+  unitMoveAnimations,
   activeSide,
   movedUnitIds,
   attackedUnitIds,
   selectedUnitIds,
   targetUnitId,
+  attackImpact = null,
   inspectedHexId,
   guidedHexId,
   legalMoves,
+  legalMovePaths,
   lineOfSights,
   retreatOrigin,
   retreatDestinations,
@@ -305,12 +402,17 @@ export function GameBoard({
   const [camera, setCamera] = useState<Camera>(() =>
     getFullCamera(prefersLandscapeBoard())
   );
+  const [hoveredHexId, setHoveredHexId] = useState<HexId | null>(null);
+  const [tappedMovePath, setTappedMovePath] = useState<readonly HexId[] | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const pointers = useRef(new Map<number, Point>());
   const dragStart = useRef<DragStart | null>(null);
   const pinchStart = useRef<PinchStart | null>(null);
-  const didPan = useRef(false);
-  const pressedHex = useRef<HexId | null>(null);
+  const pressedLocation = useRef<{ pointerId: number; hexId: HexId | null; point: Point } | null>(null);
+  const tappedDestination = tappedMovePath?.at(-1);
+  const touchPreview = tappedDestination && legalMovePaths?.get(tappedDestination) === tappedMovePath
+    ? tappedMovePath
+    : null;
 
   useEffect(() => {
     if (
@@ -324,16 +426,22 @@ export function GameBoard({
     const handleChange = (event: MediaQueryListEvent) => {
       setLandscape(event.matches);
       setCamera(getFullCamera(event.matches));
+      setHoveredHexId(null);
       pointers.current.clear();
       dragStart.current = null;
       pinchStart.current = null;
-      pressedHex.current = null;
+      pressedLocation.current = null;
     };
     media.addEventListener("change", handleChange);
     return () => media.removeEventListener("change", handleChange);
   }, []);
 
   const targetUnit = units.find((unit) => unit.id === targetUnitId);
+  const impactDefender = attackImpact?.defender;
+  // Keep the eliminated defender visible through the impact and fade.
+  const displayedUnits = impactDefender
+    ? units.map((unit) => unit.id === impactDefender.id && !unit.hexId ? impactDefender : unit)
+    : units;
   const guidedCell = guidedHexId ? BOARD_BY_ID.get(guidedHexId) : undefined;
 
   useEffect(() => {
@@ -385,18 +493,21 @@ export function GameBoard({
   }
 
   function onPointerDown(event: ReactPointerEvent<SVGSVGElement>) {
+    setHoveredHexId(null);
     event.currentTarget.setPointerCapture(event.pointerId);
-    pointers.current.set(event.pointerId, eventPoint(event));
-    didPan.current = false;
+    const point = eventPoint(event);
+    pointers.current.set(event.pointerId, point);
     const activePointers = [...pointers.current.values()];
     if (activePointers.length === 1) {
-      const hit = (event.target as Element).closest?.(".hex-hit");
-      const hexId = hit?.getAttribute("data-hex-id") as HexId | null;
-      pressedHex.current = hexId && BOARD_BY_ID.has(hexId) ? hexId : null;
-      dragStart.current = { pointer: activePointers[0], camera };
+      pressedLocation.current = {
+        pointerId: event.pointerId,
+        hexId: pointerHexId(event.target),
+        point
+      };
+      dragStart.current = { pointer: point, camera };
       pinchStart.current = null;
     } else if (activePointers.length === 2) {
-      pressedHex.current = null;
+      pressedLocation.current = null;
       pinchStart.current = {
         distance: distance(activePointers[0], activePointers[1]),
         midpoint: midpoint(activePointers[0], activePointers[1]),
@@ -407,7 +518,19 @@ export function GameBoard({
   }
 
   function onPointerMove(event: ReactPointerEvent<SVGSVGElement>) {
-    if (!pointers.current.has(event.pointerId)) return;
+    if (!pointers.current.has(event.pointerId)) {
+      if (
+        event.pointerType === "mouse" &&
+        event.buttons === 0 &&
+        pointers.current.size === 0 &&
+        legalMovePaths
+      ) {
+        const id = pointerHexId(event.target);
+        setTappedMovePath(null);
+        setHoveredHexId(id && legalMovePaths.has(id) ? id : null);
+      }
+      return;
+    }
     pointers.current.set(event.pointerId, eventPoint(event));
     const activePointers = [...pointers.current.values()];
     const rect = event.currentTarget.getBoundingClientRect();
@@ -415,10 +538,11 @@ export function GameBoard({
     if (activePointers.length === 1 && dragStart.current) {
       const dx = activePointers[0].x - dragStart.current.pointer.x;
       const dy = activePointers[0].y - dragStart.current.pointer.y;
-      if (Math.hypot(dx, dy) > 5) {
-        didPan.current = true;
-        pressedHex.current = null;
+      if (Math.hypot(dx, dy) > TAP_DISTANCE) {
+        pressedLocation.current = null;
       }
+      if (event.pointerType === "touch" && pressedLocation.current) return;
+
       setCamera(
         clampCamera({
           ...dragStart.current.camera,
@@ -427,7 +551,6 @@ export function GameBoard({
         }, landscape)
       );
     } else if (activePointers.length === 2 && pinchStart.current) {
-      didPan.current = true;
       const currentDistance = distance(activePointers[0], activePointers[1]);
       const currentMidpoint = midpoint(activePointers[0], activePointers[1]);
       const scale = currentDistance / Math.max(1, pinchStart.current.distance);
@@ -452,23 +575,42 @@ export function GameBoard({
     }
   }
 
+  function activateHex(hexId: HexId, touch = false) {
+    const path = touch ? legalMovePaths?.get(hexId) : undefined;
+    if (path && path !== touchPreview) {
+      setTappedMovePath(path);
+      return;
+    }
+    setTappedMovePath(null);
+    onHexActivate(hexId, path !== undefined);
+  }
+
   function onPointerUp(
     event: ReactPointerEvent<SVGSVGElement>,
-    activatePressedHex = true
+    allowTap = true
   ) {
-    const hexToActivate =
-      activatePressedHex && !didPan.current ? pressedHex.current : null;
+    const location = pressedLocation.current;
     pointers.current.delete(event.pointerId);
-    pressedHex.current = null;
+    pressedLocation.current = null;
     const remaining = [...pointers.current.values()];
     pinchStart.current = null;
     dragStart.current =
       remaining.length === 1 ? { pointer: remaining[0], camera } : null;
-    if (hexToActivate) onHexActivate(hexToActivate);
+    if (!allowTap || location?.pointerId !== event.pointerId) return;
+
+    const touch = event.pointerType === "touch";
+    if (touch && distance(location.point, eventPoint(event)) > TAP_DISTANCE) return;
+
+    if (location.hexId) {
+      activateHex(location.hexId, touch);
+    } else if (touch) {
+      setTappedMovePath(null);
+    }
   }
 
   function onWheel(event: WheelEvent<SVGSVGElement>) {
     event.preventDefault();
+    setHoveredHexId(null);
     const rect = event.currentTarget.getBoundingClientRect();
     setZoom(Math.exp(-event.deltaY * 0.001), {
       x: (event.clientX - rect.left) / rect.width,
@@ -484,6 +626,9 @@ export function GameBoard({
       .map((point) => `${point.x},${point.y}`)
       .join(" ")
   }));
+  const legalDestinations = legalMovePaths ?? legalMoves;
+  const hoverPreview = hoveredHexId ? legalMovePaths?.get(hoveredHexId) : undefined;
+  const previewPath = hoverPreview ?? touchPreview;
 
   const fullCamera = getFullCamera(landscape);
   const boardTransform = landscape
@@ -505,6 +650,7 @@ export function GameBoard({
         aria-label={translate(locale, "board.label")}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
+        onPointerLeave={() => setHoveredHexId(null)}
         onPointerUp={onPointerUp}
         onPointerCancel={(event) => onPointerUp(event, false)}
         onWheel={onWheel}
@@ -528,9 +674,11 @@ export function GameBoard({
               const pursuitCandidate = occupyingUnit
                 ? pursuitUnitIds.includes(occupyingUnit.id)
                 : false;
+              const touchDestination = touchPreview !== null && cell.id === tappedDestination;
               const classes = [
                 "hex-hit",
-                legalMoves.has(cell.id) ? "is-legal" : "",
+                legalDestinations?.has(cell.id) ? "is-legal" : "",
+                touchDestination ? "is-touch-destination" : "",
                 selected ? "is-selected" : "",
                 selectionIndex === 1 ? "is-supporting" : "",
                 target ? "is-target" : "",
@@ -550,7 +698,6 @@ export function GameBoard({
                   ? "is-pursuit-selected"
                   : "",
                 cell.id === inspectedHexId ? "is-inspected" : "",
-                cell.victory ? "is-victory" : "",
                 cell.terrain.includes("elbe") ? "is-impassable" : ""
               ].join(" ");
               const terrain = cell.terrain
@@ -599,19 +746,27 @@ export function GameBoard({
                   aria-label={label}
                   aria-pressed={
                     cell.id === inspectedHexId ||
+                    touchDestination ||
                     cell.id === selectedRetreatDestination ||
                     occupyingUnit?.id === selectedPursuitUnitId
                   }
                   onKeyDown={(event) => {
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
-                      onHexActivate(cell.id);
+                      activateHex(cell.id);
                     }
                   }}
                 />
               );
             })}
           </g>
+
+          {previewPath && <MovePreview path={previewPath} />}
+          {unitMoveAnimations && [...unitMoveAnimations].map(([unitId, animation]) =>
+            animation.keepPreview ? (
+              <MovePreview key={unitId} path={animation.path} showDestinationBorder />
+            ) : null
+          )}
 
           {renderedLines.map(({ lineOfSight, points }, index) =>
             points ? (
@@ -624,8 +779,11 @@ export function GameBoard({
             ) : null
           )}
 
-          <g className="unit-layer">
-            {units.map((unit) => (
+          <g
+            key={unitLayerKey}
+            className={unitLayerKey === undefined ? "unit-layer" : "unit-layer is-animated"}
+          >
+            {displayedUnits.map((unit) => (
               <Counter
                 key={unit.id}
                 locale={locale}
@@ -645,6 +803,8 @@ export function GameBoard({
                 retreating={unit.hexId === retreatOrigin}
                 pursuitCandidate={pursuitUnitIds.includes(unit.id)}
                 pursuitSelected={unit.id === selectedPursuitUnitId}
+                attackImpact={unit.id === impactDefender?.id ? attackImpact : null}
+                moveAnimation={unitMoveAnimations?.get(unit.id)}
                 active={unit.side === activeSide}
                 landscape={landscape}
               />
@@ -656,6 +816,16 @@ export function GameBoard({
               <polygon points={hexPolygonPoints(guidedCell.center)} />
             </g>
           )}
+          <g aria-hidden="true" pointerEvents="none">
+            {OBJECTIVE_CELLS.map((cell) => (
+              <path
+                key={cell.id}
+                className="objective-marker"
+                transform={`translate(${cell.center.x} ${cell.center.y}) rotate(${landscape ? -90 : 0}) translate(0 75)`}
+                d="M-20 15V-15H22L14-6L22 3H-14V15Z"
+              />
+            ))}
+          </g>
         </g>
       </svg>
 
@@ -670,8 +840,8 @@ export function GameBoard({
           ⤢
         </button>
       </div>
-      <p className="board-hint">
-        {helpText ?? translate(locale, "board.help")}
+      <p className={`board-hint${touchPreview ? " is-confirming-move" : ""}`} aria-live="polite">
+        {touchPreview ? translate(locale, "board.confirmMove") : helpText ?? translate(locale, "board.help")}
       </p>
     </section>
   );

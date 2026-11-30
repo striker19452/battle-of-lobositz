@@ -17,6 +17,7 @@ import {
   applyStartOfTurnRules,
   gameReducer,
   getEnemyZoc,
+  getLegalMovePaths,
   getLegalMoves,
   getLineOfSight,
   getPursuitCandidates,
@@ -340,6 +341,20 @@ describe("saved games", () => {
 });
 
 describe("movement", () => {
+  it("keeps the legal detour around an enemy blocking the direct route", () => {
+    const stats = { attack: 2, range: 2, movement: 3, defense: 6 };
+    const state: GameState = {
+      ...isolatedState([
+        piece("P-I-1", "prussian", "infantry", "4,4", stats),
+        { ...piece("A-I-1", "austrian", "infantry", "4,5", stats), status: "disordered" }
+      ]),
+      phase: "move"
+    };
+
+    expect(getLegalMovePaths(state, "P-I-1").get("4,6"))
+      .toEqual(["4,4", "3,5", "3,6", "4,6"]);
+  });
+
   it("never allows a unit to enter an Elbe hex", () => {
     const state = createInitialState();
     const movedState: GameState = {
@@ -424,9 +439,9 @@ describe("movement", () => {
       )
     };
 
-    const legal = getLegalMoves(isolated, "P-I-1");
-    expect(legal.has("7,6")).toBe(true);
-    expect(legal.has("7,7")).toBe(true);
+    const legal = getLegalMovePaths(isolated, "P-I-1");
+    expect(legal.get("7,6")).toEqual(["7,5", "7,6"]);
+    expect(legal.get("7,7")).toEqual(["7,5", "7,6", "7,7"]);
   });
 
   it("stops after entering a marsh hex away from the bridge", () => {

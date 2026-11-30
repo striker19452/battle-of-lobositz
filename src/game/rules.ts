@@ -64,9 +64,9 @@ function forcesStop(cell: HexCell, previous: HexCell): boolean {
   );
 }
 
-export function getLegalMoves(state: GameState, unitId: string): Set<HexId> {
+export function getLegalMovePaths(state: GameState, unitId: string): Map<HexId, HexId[]> {
   const piece = getUnit(state, unitId);
-  const legal = new Set<HexId>();
+  const legal = new Map<HexId, HexId[]>();
   if (
     !piece ||
     !piece.hexId ||
@@ -87,18 +87,18 @@ export function getLegalMoves(state: GameState, unitId: string): Set<HexId> {
   );
   const origin = piece.hexId;
   const originInZoc = enemyZoc.has(origin);
-  const queue: Array<{ id: HexId; distance: number }> = [{ id: origin, distance: 0 }];
-  const bestDistance = new Map<HexId, number>([[origin, 0]]);
+  const queue: HexId[][] = [[origin]];
+  const queued = new Set([origin]);
 
   while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (current.distance >= piece.stats.movement) continue;
-    const cell = BOARD_BY_ID.get(current.id);
+    const path = queue.shift()!;
+    const nextDistance = path.length;
+    if (nextDistance - 1 >= piece.stats.movement) continue;
+    const cell = BOARD_BY_ID.get(path[path.length - 1]);
     if (!cell) continue;
 
     for (const neighborId of getNeighborIds(cell, BOARD_BY_ID)) {
       const destination = BOARD_BY_ID.get(neighborId)!;
-      const nextDistance = current.distance + 1;
       const occupyingUnit = occupied.get(neighborId);
       const destinationInZoc = enemyZoc.has(neighborId);
 
@@ -106,24 +106,26 @@ export function getLegalMoves(state: GameState, unitId: string): Set<HexId> {
       if (occupyingUnit?.side !== undefined && occupyingUnit.side !== piece.side) continue;
       if (originInZoc && destinationInZoc) continue;
 
-      if (!occupyingUnit) legal.add(neighborId);
+      const nextPath = [...path, neighborId];
+      if (!occupyingUnit && !legal.has(neighborId)) legal.set(neighborId, nextPath);
 
       const mustStop =
         forcesStop(destination, cell) ||
-        crossesElevationLine(current.id, neighborId) ||
+        crossesElevationLine(cell.id, neighborId) ||
         destinationInZoc ||
         nextDistance >= piece.stats.movement;
-      if (mustStop) continue;
+      if (mustStop || queued.has(neighborId)) continue;
 
-      const previousDistance = bestDistance.get(neighborId);
-      if (previousDistance === undefined || nextDistance < previousDistance) {
-        bestDistance.set(neighborId, nextDistance);
-        queue.push({ id: neighborId, distance: nextDistance });
-      }
+      queued.add(neighborId);
+      queue.push(nextPath);
     }
   }
 
   return legal;
+}
+
+export function getLegalMoves(state: GameState, unitId: string): Set<HexId> {
+  return new Set(getLegalMovePaths(state, unitId).keys());
 }
 
 function axialPathToHexIds(start: HexCell, end: HexCell, sign: 1 | -1): HexId[] {

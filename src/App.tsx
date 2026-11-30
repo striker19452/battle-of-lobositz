@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import type { AttackImpactState } from "./components/AttackImpact";
 import {
   CombatResult,
   type CombatReport
 } from "./components/CombatResult";
 import { DiceRoll, type DiceRollState } from "./components/DiceRoll";
-import { GameBoard } from "./components/GameBoard";
+import { GameBoard, type CounterMoveAnimation } from "./components/GameBoard";
 import { GameGuide } from "./components/GameGuide";
 import { MusicToggle } from "./components/MusicToggle";
 import { PursuitPanel } from "./components/PursuitPanel";
@@ -17,7 +18,7 @@ import { BOARD_BY_ID } from "./game/scenario";
 import {
   applyStartOfTurnRules,
   gameReducer,
-  getLegalMoves,
+  getLegalMovePaths,
   getUnit,
   getUnitAt,
   resolveAttack,
@@ -168,6 +169,9 @@ export default function App() {
   const [endTurnArmed, setEndTurnArmed] = useState(false);
   const [diceRoll, setDiceRoll] = useState<DiceRollState | null>(null);
   const [combatReport, setCombatReport] = useState<CombatReport | null>(null);
+  const [attackImpact, setAttackImpact] = useState<AttackImpactState | null>(null);
+  const [unitLayerKey, setUnitLayerKey] = useState(0);
+  const [unitMoveAnimations, setUnitMoveAnimations] = useState(new Map<string, CounterMoveAnimation>());
   const [retreatDestination, setRetreatDestination] = useState<HexId | null>(null);
   const [pursuitUnitId, setPursuitUnitId] = useState<string | null>(null);
   const [manualSave, setManualSave] = useState<ManualSave | null>(readManualSave);
@@ -192,8 +196,9 @@ export default function App() {
   const rulingRef = useRef<HTMLElement | null>(null);
   const terrainRef = useRef<HTMLElement | null>(null);
   const isRolling = diceRoll?.phase === "rolling";
-  const pendingRetreat = state.pendingRetreat;
-  const pendingPursuit = state.pendingPursuit;
+  const attackBusy = isRolling || attackImpact !== null;
+  const pendingRetreat = attackImpact ? null : state.pendingRetreat;
+  const pendingPursuit = attackImpact ? null : state.pendingPursuit;
   const decisionPending = Boolean(pendingRetreat || pendingPursuit);
   const retreatKey = pendingRetreat
     ? `${pendingRetreat.defenderId}:${pendingRetreat.destinations.join(",")}`
@@ -423,11 +428,11 @@ export default function App() {
     }
     return details;
   }, [inspectedHex, locale]);
-  const legalMoves = useMemo(
+  const legalMovePaths = useMemo(
     () =>
       selectedUnitIds[0]
-        ? getLegalMoves(state, selectedUnitIds[0])
-        : new Set<HexId>(),
+        ? getLegalMovePaths(state, selectedUnitIds[0])
+        : new Map<HexId, HexId[]>(),
     [selectedUnitIds, state]
   );
   const attackValidation = useMemo(
@@ -460,9 +465,25 @@ export default function App() {
     return () => window.cancelAnimationFrame(frame);
   }, [guideShowsAttackButton, selectedUnitIds.length, targetUnitId]);
 
-  function activateHex(hexId: HexId) {
+  function animateUnitMove(unitId: string, path: readonly HexId[], keepPreview: boolean) {
+    const animation: CounterMoveAnimation = {
+      path,
+      keepPreview,
+      onComplete: () => {
+        setUnitMoveAnimations((current) => {
+          if (current.get(unitId) !== animation) return current;
+          const remaining = new Map(current);
+          remaining.delete(unitId);
+          return remaining;
+        });
+      }
+    };
+    setUnitMoveAnimations((current) => new Map(current).set(unitId, animation));
+  }
+
+  function activateHex(hexId: HexId, keepMovePreview = false) {
     setInspectedHexId(hexId);
-    if (isRolling || state.winner) return;
+    if (attackBusy || state.winner) return;
     setJustHandedOff(false);
     setEndTurnArmed(false);
     const occupyingUnit = getUnitAt(state, hexId);
@@ -485,61 +506,63 @@ export default function App() {
     }
 
     if (occupyingUnit?.side === state.activeSide) {
-      if (state.phase === "move") {
+      const unitId = occupyingUnit.id;
+      if (selectedUnitIds.includes(unitId)) {
         setSelectedUnitIds((current) =>
-          current[0] === occupyingUnit.id ? [] : [occupyingUnit.id]
+          current.filter((id) => id !== unitId)
         );
-        setTargetUnitId(null);
+        setInspectedHexId(null);
+      } else if (state.phase === "move") {
+        setSelectedUnitIds([unitId]);
       } else {
-        setSelectedUnitIds((current) => {
-          if (current.includes(occupyingUnit.id)) {
-            return current.filter((id) => id !== occupyingUnit.id);
-          }
-          if (current.length < 2) return [...current, occupyingUnit.id];
-          return [current[0], occupyingUnit.id];
-        });
+        setSelectedUnitIds((current) => [...current.slice(0, 1), unitId]);
       }
+      if (state.phase === "move") setTargetUnitId(null);
       return;
     }
 
-    if (!selectedUnit) {
-      setTargetUnitId(occupyingUnit?.id ?? null);
-      return;
-    }
-
-    if (state.phase === "move" && legalMoves.has(hexId)) {
+    const movePath = legalMovePaths.get(hexId);
+    if (selectedUnit && movePath) {
+      if (movePath.length > 2 || keepMovePreview) {
+        animateUnitMove(selectedUnit.id, movePath, keepMovePreview);
+      }
       dispatch({ type: "move", unitId: selectedUnit.id, destination: hexId });
       if (guideEnabled) setSelectedUnitIds([]);
       setTargetUnitId(null);
       return;
     }
 
-    if (state.phase === "attack" && occupyingUnit?.side !== state.activeSide) {
-      setTargetUnitId(occupyingUnit?.id ?? null);
+    const nextTargetUnitId =
+      state.phase === "attack" || !selectedUnit ? occupyingUnit?.id ?? null : null;
+    if (nextTargetUnitId !== null && nextTargetUnitId === targetUnitId) {
+      setTargetUnitId(null);
+      setInspectedHexId(null);
       return;
     }
-
-    setTargetUnitId(null);
+    setTargetUnitId(nextTargetUnitId);
   }
 
   function performAttack() {
     if (
-      isRolling ||
+      attackBusy ||
       decisionPending ||
       selectedUnitIds.length === 0 ||
-      !targetUnitId ||
+      !targetUnit?.hexId ||
       !attackValidation?.legal
     ) {
       return;
     }
     const attackerIds = [...selectedUnitIds];
-    const defenderId = targetUnitId;
+    const defender = targetUnit;
+    const defenderId = defender.id;
     const die = Math.floor(Math.random() * 6) + 1;
     const resolution = resolveAttack(state, attackerIds, defenderId, die);
     if (!resolution) return;
-    const rollDuration = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      ? 120
-      : 900;
+    const impactKind = selectedUnits.every((unit) =>
+      unit.kind === "cavalry" || unit.kind === "lightCavalry"
+    ) ? "saber" : "blast";
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const rollDuration = reducedMotion.matches ? 120 : 900;
     setCombatReport(null);
     setDiceRoll({ phase: "rolling", value: die });
     if (diceTimer.current) window.clearTimeout(diceTimer.current);
@@ -552,6 +575,19 @@ export default function App() {
       });
       setDiceRoll({ phase: "result", value: die });
       setCombatReport({ attackerIds, defenderId, resolution });
+      const impact = { kind: impactKind, defender } as const;
+      const finishImpact = () => setAttackImpact(null);
+      setAttackImpact({
+        ...impact,
+        phase: "impact",
+        onComplete: () => {
+          if (resolution.outcome === "eliminated" && !reducedMotion.matches) {
+            setAttackImpact({ ...impact, phase: "fade", onComplete: finishImpact });
+            return;
+          }
+          finishImpact();
+        }
+      });
       setSelectedUnitIds([]);
       setTargetUnitId(null);
       diceTimer.current = null;
@@ -560,7 +596,7 @@ export default function App() {
 
   function armOrEndTurn() {
     if (
-      isRolling ||
+      attackBusy ||
       decisionPending ||
       state.winner ||
       state.prussianEngagementRequired
@@ -582,6 +618,8 @@ export default function App() {
   }
 
   function clearTransientUi() {
+    setUnitLayerKey((current) => current + 1);
+    setUnitMoveAnimations(new Map());
     setSelectedUnitIds([]);
     setTargetUnitId(null);
     setInspectedHexId(null);
@@ -589,6 +627,7 @@ export default function App() {
     setJustHandedOff(false);
     setDiceRoll(null);
     setCombatReport(null);
+    setAttackImpact(null);
   }
 
   function startNewGame(
@@ -655,7 +694,7 @@ export default function App() {
   }
 
   function saveCurrentGame() {
-    if (isRolling) return;
+    if (attackBusy) return;
     const savedGame: ManualSave = {
       version: 1,
       savedAt: new Date().toISOString(),
@@ -673,7 +712,7 @@ export default function App() {
   }
 
   function armOrLoadGame() {
-    if (isRolling || !manualSave) return;
+    if (attackBusy || !manualSave) return;
     if (!loadArmed) {
       setLoadArmed(true);
       setSaveNotice(null);
@@ -712,7 +751,7 @@ export default function App() {
     : null;
 
   const movementRuling = selectedUnit && state.phase === "move"
-    ? (legalMoves.size > 0
+    ? (legalMovePaths.size > 0
       ? "panel.move.destinations"
       : state.movedThisTurn.includes(selectedUnit.id)
         ? "panel.move.alreadyMoved"
@@ -730,7 +769,7 @@ export default function App() {
         )
       })
     : movementRuling
-      ? translate(locale, movementRuling, { count: legalMoves.size })
+      ? translate(locale, movementRuling, { count: legalMovePaths.size })
       : null;
   const attackLabel = isRolling
     ? "dice.rolling"
@@ -743,7 +782,7 @@ export default function App() {
     <button
       type="button"
       className="attack-button"
-      disabled={!canRoll || isRolling}
+      disabled={!canRoll || attackBusy}
       onClick={performAttack}
     >
       {translate(locale, attackLabel, { attack: attackValidation?.attackFactor ?? 0 })}
@@ -815,7 +854,7 @@ export default function App() {
                   ].join(" ")}
                   aria-pressed={state.phase === phase}
                   disabled={
-                    isRolling ||
+                    attackBusy ||
                     decisionPending ||
                     Boolean(state.winner) ||
                     (phase === "attack" &&
@@ -861,7 +900,7 @@ export default function App() {
                 type="button"
                 className={`end-turn-button ${endTurnArmed ? "is-armed" : ""} ${guidance?.action === "end" ? "is-guide-action" : ""}`}
                 disabled={
-                  isRolling ||
+                  attackBusy ||
                   decisionPending ||
                   Boolean(state.winner) ||
                   state.prussianEngagementRequired
@@ -898,14 +937,17 @@ export default function App() {
           <GameBoard
             locale={locale}
             units={state.units}
+            unitLayerKey={unitLayerKey}
+            unitMoveAnimations={unitMoveAnimations}
             activeSide={state.activeSide}
             movedUnitIds={state.movedThisTurn}
             attackedUnitIds={state.attackedThisTurn}
             selectedUnitIds={selectedUnitIds}
             targetUnitId={targetUnitId}
+            attackImpact={attackImpact}
             inspectedHexId={inspectedHexId}
             guidedHexId={guidance?.hexId}
-            legalMoves={legalMoves}
+            legalMovePaths={legalMovePaths}
             lineOfSights={attackValidation?.lineOfSights ?? []}
             retreatOrigin={pendingRetreat?.origin ?? null}
             retreatDestinations={pendingRetreat?.destinations ?? []}
@@ -996,7 +1038,7 @@ export default function App() {
                   {state.phase === "attack" && (
                     <button
                       type="button"
-                      disabled={isRolling}
+                      disabled={attackBusy}
                       onClick={() =>
                         setSelectedUnitIds((current) =>
                           current.filter((id) => id !== selectedUnit.id)
@@ -1023,7 +1065,7 @@ export default function App() {
                     <h2>{translate(locale, "panel.supportingAttacker")}</h2>
                     <button
                       type="button"
-                      disabled={isRolling}
+                      disabled={attackBusy}
                       onClick={() =>
                         setSelectedUnitIds((current) =>
                           current.filter((id) => id !== selectedUnits[1].id)
@@ -1146,13 +1188,13 @@ export default function App() {
               </time>
             </div>
             <div className="save-panel__actions">
-              <button type="button" disabled={isRolling} onClick={saveCurrentGame}>
+              <button type="button" disabled={attackBusy} onClick={saveCurrentGame}>
                 {translate(locale, "save.action")}
               </button>
               <button
                 type="button"
                 className={loadArmed ? "is-armed" : ""}
-                disabled={isRolling || !manualSave}
+                disabled={attackBusy || !manualSave}
                 onClick={armOrLoadGame}
               >
                 {translate(
@@ -1163,7 +1205,7 @@ export default function App() {
               <button
                 type="button"
                 className="save-panel__new-setup"
-                disabled={isRolling}
+                disabled={attackBusy}
                 onClick={openNewGameSetup}
               >
                 {translate(locale, "panel.reset")}
