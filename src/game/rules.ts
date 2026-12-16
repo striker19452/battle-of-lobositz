@@ -5,7 +5,7 @@ import {
   getNeighborIds,
   toHexId
 } from "./hex";
-import { BOARD_BY_ID, createInitialState } from "./scenario";
+import { BOARD_BY_ID, OBJECTIVE_CELLS, createInitialState } from "./scenario";
 import { crossesElevationLine } from "./terrainEdges";
 import type {
   AttackResolution,
@@ -56,12 +56,27 @@ function isImpassable(cell: HexCell): boolean {
   return cell.terrain.includes("elbe");
 }
 
-function forcesStop(cell: HexCell, previous: HexCell): boolean {
-  return cell.terrain.some(
+function stoppingTerrain(cell: HexCell, previous: HexCell) {
+  return cell.terrain.find(
     (terrain) =>
       STOP_TERRAIN.has(terrain) &&
       !(terrain === "stream" && cell.bridge && previous.road)
   );
+}
+
+export function getMovementStopReasons(state: GameState, path: readonly HexId[]) {
+  const lastHex = path.at(-1);
+  const previousHex = path.at(-2);
+  const destination = lastHex && BOARD_BY_ID.get(lastHex);
+  const previous = previousHex && BOARD_BY_ID.get(previousHex);
+  if (!destination || !previous) return [];
+
+  const reasons = [];
+  const terrain = stoppingTerrain(destination, previous);
+  if (terrain) reasons.push(terrain);
+  if (crossesElevationLine(previous.id, destination.id)) reasons.push("elevationLine");
+  if (getEnemyZoc(state, state.activeSide).has(destination.id)) reasons.push("enemyZoc");
+  return reasons;
 }
 
 export function getLegalMovePaths(state: GameState, unitId: string): Map<HexId, HexId[]> {
@@ -110,7 +125,7 @@ export function getLegalMovePaths(state: GameState, unitId: string): Map<HexId, 
       if (!occupyingUnit && !legal.has(neighborId)) legal.set(neighborId, nextPath);
 
       const mustStop =
-        forcesStop(destination, cell) ||
+        stoppingTerrain(destination, cell) ||
         crossesElevationLine(cell.id, neighborId) ||
         destinationInZoc ||
         nextDistance >= piece.stats.movement;
@@ -329,13 +344,14 @@ export function validateCombinedAttack(
   const validations = uniqueAttackerIds.map((id) =>
     validateAttack(state, id, defenderId)
   );
-  const invalid = validations.find((validation) => !validation.legal);
-  if (invalid) {
+  const rejectedAttackerIndex = validations.findIndex((validation) => !validation.legal);
+  if (rejectedAttackerIndex >= 0) {
     return {
       legal: false,
-      key: invalid.key,
+      key: validations[rejectedAttackerIndex].key,
       lineOfSights,
-      attackFactor
+      attackFactor,
+      rejectedAttackerIndex
     };
   }
 
@@ -620,7 +636,8 @@ export function resolveAttack(
       defender: defender.id,
       die,
       attack: attackTotal,
-      defense: defenseTotal
+      defense: defenseTotal,
+      target: defenderCell.id
     })
   };
   const abandonedHex = defenderCell.id;
@@ -709,6 +726,7 @@ export function resolveRetreatChoice(
     pendingRetreat: null,
     log: appendLog(state, "log.retreat", {
       defender: defender.id,
+      origin: pending.origin,
       destination
     }, defender.side)
   };
@@ -744,17 +762,12 @@ function recoverUnits(state: GameState): Unit[] {
   );
 }
 
-function prussianVictory(units: Unit[]): boolean {
-  return [...BOARD_BY_ID.values()]
-    .filter((cell) => cell.victory)
-    .every((cell) =>
-      units.some(
-        (unit) =>
-          unit.side === "prussian" &&
-          unit.status === "active" &&
-          unit.hexId === cell.id
-      )
-    );
+export function getPrussianObjectiveCount(units: Unit[]): number {
+  return OBJECTIVE_CELLS.filter((cell) =>
+    units.some((unit) =>
+      unit.side === "prussian" && unit.status === "active" && unit.hexId === cell.id
+    )
+  ).length;
 }
 
 export function gameReducer(state: GameState, action: GameAction): GameState {
@@ -781,6 +794,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
         movedThisTurn: [...state.movedThisTurn, piece.id],
         log: appendLog(state, "log.move", {
           unit: piece.id,
+          origin: piece.hexId!,
           destination: action.destination
         })
       };
@@ -844,6 +858,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
         pending.destination
       );
       if (!candidates.includes(action.unitId)) return state;
+      const pursuer = getUnit(state, action.unitId)!;
       return {
         ...state,
         units: state.units.map((unit) =>
@@ -854,6 +869,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
         pendingPursuit: null,
         log: appendLog(state, "log.pursuit", {
           unit: action.unitId,
+          origin: pursuer.hexId!,
           destination: pending.destination
         })
       };
@@ -862,7 +878,8 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
       if (state.prussianEngagementRequired) return state;
       const recoveredUnits = recoverUnits(state);
       const winner =
-        state.activeSide === "austrian" && prussianVictory(recoveredUnits)
+        state.activeSide === "austrian" &&
+        getPrussianObjectiveCount(recoveredUnits) === OBJECTIVE_CELLS.length
           ? "prussian"
           : null;
       const nextSide = opposite(state.activeSide);

@@ -73,6 +73,14 @@ async function screenshot(filename) {
   await writeFile(resolve(outputDir, filename), Buffer.from(result.data, "base64"));
 }
 
+async function waitForSelector(selector) {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if (await evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`)) return;
+    await wait(100);
+  }
+  throw new Error(`Timed out waiting for ${selector}`);
+}
+
 async function clickSelector(selector) {
   await evaluate(`document.querySelector(${JSON.stringify(selector)})?.scrollIntoView({
     block: "center",
@@ -102,7 +110,22 @@ async function clickSelector(selector) {
   });
 }
 
-async function installControlledState() {
+async function tapHex(hex) {
+  const point = await evaluate(`(() => {
+    const hit = document.querySelector('.hex-hit[data-hex-id="' + ${JSON.stringify(hex)} + '"]');
+    const rect = hit.getBoundingClientRect();
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  })()`);
+  await command("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+  await command("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+}
+
+async function installControlledState({
+  phase = "move",
+  movedThisTurn = [],
+  attackedThisTurn = [],
+  defenderHex = "7,4"
+} = {}) {
   await evaluate(`(() => {
     const key = "lobositz-game-v2";
     const state = JSON.parse(localStorage.getItem(key));
@@ -110,7 +133,7 @@ async function installControlledState() {
       "P-I-1": "0,7",
       "P-I-2": "6,4",
       "P-G-1": "7,3",
-      "A-I-1": "7,4"
+      "A-I-1": ${JSON.stringify(defenderHex)}
     };
     state.units = state.units.map((unit) => ({
       ...unit,
@@ -119,9 +142,13 @@ async function installControlledState() {
     }));
     state.turn = 1;
     state.activeSide = "prussian";
-    state.phase = "move";
-    state.movedThisTurn = [];
-    state.attackedThisTurn = [];
+    state.phase = ${JSON.stringify(phase)};
+    state.movedThisTurn = ${JSON.stringify(movedThisTurn)};
+    state.attackedThisTurn = ${JSON.stringify(attackedThisTurn)};
+    state.options = { prussianMustEngage: false };
+    state.prussianEngagementRequired = false;
+    state.pendingRetreat = null;
+    state.pendingPursuit = null;
     state.winner = null;
     state.log = [{ id: 1, key: "log.gameReady", side: "prussian" }];
     localStorage.setItem(key, JSON.stringify(state));
@@ -153,11 +180,12 @@ await loaded;
 await evaluate(`localStorage.removeItem("lobositz-game-v1")`);
 await evaluate(`localStorage.removeItem("lobositz-game-v2")`);
 await evaluate(`localStorage.removeItem("lobositz-manual-save-v1")`);
+await evaluate(`localStorage.setItem("lobositz-locale", "zh-CN")`);
 const reloaded = waitForEvent("Page.loadEventFired");
 await command("Page.reload");
 await reloaded;
 await wait(1800);
-await evaluate(`document.querySelector(".inspector__footer button")?.click()`);
+await clickSelector(".quick-start__actions button:nth-child(2)");
 await wait(180);
 await screenshot("mobile-true.png");
 
@@ -179,6 +207,25 @@ const initial = await evaluate(`(() => ({
   })(),
   overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth
 }))()`);
+
+const keyboardStart = await evaluate(`(() => {
+  const stops = document.querySelectorAll(".hex-hit[tabindex='0']");
+  if (stops.length !== 1) throw new Error("Expected one keyboard tab stop on the board.");
+  stops[0].focus();
+  return stops[0].dataset.hexId;
+})()`);
+await command("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 });
+await command("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 });
+const keyboardEnd = await evaluate(`document.activeElement?.getAttribute("data-hex-id")`);
+if (!keyboardEnd || keyboardStart === keyboardEnd) {
+  throw new Error("ArrowRight did not move keyboard focus to a neighboring hex.");
+}
+
+const inspectorHeight = await evaluate(`document.querySelector(".inspector").clientHeight`);
+await clickSelector(".inspector-resize");
+const inspectorExpanded = await evaluate(`document.querySelector(".inspector").clientHeight`);
+if (inspectorExpanded <= inspectorHeight) throw new Error("The mobile information panel did not expand.");
+await clickSelector(".inspector-resize");
 
 const deployment = await evaluate(`(() => {
   const units = [...document.querySelectorAll('.counter')].map((element) => ({
@@ -209,6 +256,9 @@ const deployment = await evaluate(`(() => {
   };
 })()`);
 
+await clickSelector('.game-intelligence__heading button[aria-controls="save-panel"]');
+const saveShortcut = await evaluate(`document.activeElement?.id === "save-panel"`);
+if (!saveShortcut) throw new Error("The saves shortcut did not focus the save controls.");
 await clickSelector(".save-panel__actions button:first-child");
 await wait(160);
 await screenshot("mobile-save.png");
@@ -242,8 +292,6 @@ const loadedGame = await evaluate(`(() => ({
 
 await installControlledState();
 
-await clickSelector(".phase-switch button:first-child");
-await wait(120);
 await clickSelector('.hex-hit[data-hex-id="7,4"]');
 await wait(160);
 const fieldworksInspection = await evaluate(`(() => ({
@@ -287,8 +335,8 @@ const deselection = await evaluate(`(() => ({
   inspected: document.querySelector('.hex-hit.is-inspected')?.getAttribute('data-hex-id'),
   heading: document.querySelector('.unit-inspection h2')?.textContent?.trim(),
   unit: document.querySelector('.unit-inspection .unit-summary strong')?.textContent?.trim(),
-  context: document.querySelector('.unit-inspection__context')?.textContent?.trim(),
-  stats: [...document.querySelectorAll('.unit-inspection .stat-row b')].map(
+  context: document.querySelector('.unit-inspection .unit-summary__identity small')?.textContent?.trim(),
+  stats: [...document.querySelectorAll('.unit-inspection .stat-row dd')].map(
     (element) => element.textContent?.trim()
   )
 }))()`);
@@ -299,8 +347,8 @@ const enemyUnitInspection = await evaluate(`(() => ({
   inspected: document.querySelector('.hex-hit.is-inspected')?.getAttribute('data-hex-id'),
   heading: document.querySelector('.unit-inspection h2')?.textContent?.trim(),
   unit: document.querySelector('.unit-inspection .unit-summary strong')?.textContent?.trim(),
-  context: document.querySelector('.unit-inspection__context')?.textContent?.trim(),
-  stats: [...document.querySelectorAll('.unit-inspection .stat-row b')].map(
+  context: document.querySelector('.unit-inspection .unit-summary__identity small')?.textContent?.trim(),
+  stats: [...document.querySelectorAll('.unit-inspection .stat-row dd')].map(
     (element) => element.textContent?.trim()
   )
 }))()`);
@@ -310,24 +358,45 @@ await wait(120);
 const movementSelection = await evaluate(`(() => ({
   selected: document.querySelector('.hex-hit.is-selected')?.getAttribute('data-hex-id'),
   legalCount: document.querySelectorAll('.hex-hit.is-legal').length,
-  phase: document.querySelector('.phase-switch .is-active')?.textContent?.trim(),
+  phase: document.querySelector('.phase-status strong')?.textContent?.trim(),
   crossingDestinationLegal: document.querySelector('.hex-hit[data-hex-id="0,8"]')?.classList.contains('is-legal'),
   beyondElevationLegal: document.querySelector('.hex-hit[data-hex-id="0,9"]')?.classList.contains('is-legal')
 }))()`);
 if (!movementSelection.crossingDestinationLegal) {
   throw new Error(`Selected unit has no legal destination: ${JSON.stringify(movementSelection)}`);
 }
-await clickSelector('.hex-hit[data-hex-id="0,8"]');
+await tapHex("0,8");
+const touchPreview = await evaluate(`(
+  document.querySelector('.hex-hit.is-touch-destination')?.getAttribute('data-hex-id') === '0,8' &&
+  document.querySelector('.counter[data-unit-id="P-I-1"]')?.getAttribute('data-hex-id') === '0,7'
+)`);
+if (!touchPreview) throw new Error("The first tap did not preview movement without moving.");
+await tapHex("0,8");
 await wait(180);
 const movement = await evaluate(`(() => ({
   destination: document.querySelector('.hex-hit.is-selected')?.getAttribute('data-hex-id'),
-  usage: document.querySelector('.phase-switch button:first-child small')?.textContent?.trim(),
-  log: document.querySelector('.dispatch-log li span')?.textContent?.trim()
+  usage: document.querySelector('.phase-status small')?.textContent?.trim(),
+  log: document.querySelector('.dispatch-log li p')?.textContent?.trim()
 }))()`);
 
-await evaluate(
-  `document.querySelectorAll('.phase-switch button')[1]?.click()`
-);
+await clickSelector(".phase-switch-button");
+const movementConfirmation = await evaluate(`(() => ({
+  question: document.querySelector('.phase-exit-dialog[open] h2')?.textContent?.trim(),
+  phase: document.querySelector('.phase-status strong')?.textContent?.trim()
+}))()`);
+if (movementConfirmation.question !== "还有单位可以移动。进入战斗阶段？" ||
+    movementConfirmation.phase !== "移动阶段") {
+  throw new Error(`Movement confirmation missing: ${JSON.stringify(movementConfirmation)}`);
+}
+await screenshot("mobile-movement-confirmation.png");
+await clickSelector(".phase-exit-dialog[open] button:first-child");
+const movementContinues = await evaluate(`(
+  !document.querySelector('.phase-exit-dialog[open]') &&
+  document.querySelector('.phase-status strong')?.textContent?.trim() === "移动阶段"
+)`);
+if (!movementContinues) throw new Error("Cancelling did not keep the move phase.");
+await clickSelector(".phase-switch-button");
+await clickSelector(".phase-exit-dialog[open] button:last-child");
 await wait(120);
 await clickSelector('.hex-hit[data-hex-id="6,4"]');
 await wait(180);
@@ -338,7 +407,7 @@ await wait(450);
 await screenshot("mobile-los.png");
 
 const interaction = await evaluate(`(() => ({
-  activePhase: document.querySelector('.phase-switch .is-active')?.textContent?.trim(),
+  activePhase: document.querySelector('.phase-status strong')?.textContent?.trim(),
   selectedHexes: document.querySelectorAll('.hex-hit.is-selected').length,
   selected: document.querySelector('.selection-section .unit-summary strong')?.textContent?.trim(),
   supporting: document.querySelector('.selection-section--supporting .unit-summary strong')?.textContent?.trim(),
@@ -346,6 +415,17 @@ const interaction = await evaluate(`(() => ({
   attackButton: document.querySelector('.attack-button')?.textContent?.trim(),
   losLines: document.querySelectorAll('.los-line').length
 }))()`);
+if (interaction.activePhase !== "战斗阶段") {
+  throw new Error(`Combat phase missing after confirmation: ${JSON.stringify(interaction)}`);
+}
+
+const attackVisible = await evaluate(`(() => {
+  const button = document.querySelector('.battlefield-feedback .attack-button');
+  const rect = button?.getBoundingClientRect();
+  return !!rect && !button.disabled && rect.width >= 44 && rect.height >= 44 &&
+    rect.top >= 0 && rect.bottom <= window.innerHeight;
+})()`);
+if (!attackVisible) throw new Error("The attack action is not visible beside the battlefield.");
 
 await evaluate(`Math.random = () => 0`);
 await clickSelector(".attack-button:not(:disabled)");
@@ -353,36 +433,35 @@ await wait(160);
 const rolling = await evaluate(`(() => ({
   visible: Boolean(document.querySelector('.dice-roll.is-rolling')),
   label: document.querySelector('.dice-roll__copy strong')?.textContent?.trim(),
-  attackUsage: document.querySelector('.phase-switch button:nth-child(2) small')?.textContent?.trim(),
+  attackUsage: document.querySelector('.phase-status small')?.textContent?.trim(),
   attackDisabled: document.querySelector('.attack-button')?.disabled
 }))()`);
 await screenshot("mobile-dice-rolling.png");
-await wait(900);
+await waitForSelector(".retreat-panel");
 await screenshot("mobile-dice-result.png");
 const resolution = await evaluate(`(() => ({
-  usage: document.querySelector('.phase-switch button:nth-child(2) small')?.textContent?.trim(),
+  usage: document.querySelector('.phase-status small')?.textContent?.trim(),
   selectedHexes: document.querySelectorAll('.hex-hit.is-selected').length,
   targetRemaining: Boolean(document.querySelector('.hex-hit[data-hex-id="7,4"]')?.getAttribute('aria-label')?.includes('奥地利')),
-  log: document.querySelector('.dispatch-log li span')?.textContent?.trim(),
-  diceVisible: Boolean(document.querySelector('.dice-roll.is-result')),
-  diceResult: document.querySelector('.dice-roll__copy strong')?.textContent?.trim(),
+  log: document.querySelector('.dispatch-log li p')?.textContent?.trim(),
+  diceResult: document.querySelector('.combat-formula:first-child dl > div:last-child dd')?.textContent?.trim(),
   combatVisible: Boolean(document.querySelector('.combat-result')),
-  matchup: document.querySelector('.combat-result__heading strong')?.textContent?.trim(),
-  result: document.querySelector('.combat-result__heading > b')?.textContent?.trim(),
-  attackTerms: [...document.querySelectorAll('.combat-formula:first-child .combat-equation__term')].map(
+  matchup: document.querySelector('.combat-result__opponents')?.textContent?.trim(),
+  result: document.querySelector('.combat-result__verdict strong')?.textContent?.trim(),
+  attackTerms: [...document.querySelectorAll('.combat-formula:first-child dl > div')].map(
     (term) => ({
-      value: term.querySelector('b')?.textContent?.trim(),
-      label: term.querySelector('small')?.textContent?.trim()
+      value: term.querySelector('dd')?.textContent?.trim(),
+      label: term.querySelector('dt')?.textContent?.trim()
     })
   ),
-  attackTotal: document.querySelector('.combat-formula:first-child .combat-equation__total')?.textContent?.trim(),
-  defenseTerms: [...document.querySelectorAll('.combat-formula:nth-child(2) .combat-equation__term')].map(
+  attackTotal: document.querySelector('.combat-formula:first-child h3 strong')?.textContent?.trim(),
+  defenseTerms: [...document.querySelectorAll('.combat-formula:nth-child(2) dl > div')].map(
     (term) => ({
-      value: term.querySelector('b')?.textContent?.trim(),
-      label: term.querySelector('small')?.textContent?.trim()
+      value: term.querySelector('dd')?.textContent?.trim(),
+      label: term.querySelector('dt')?.textContent?.trim()
     })
   ),
-  defenseTotal: document.querySelector('.combat-formula:nth-child(2) .combat-equation__total')?.textContent?.trim(),
+  defenseTotal: document.querySelector('.combat-formula:nth-child(2) h3 strong')?.textContent?.trim(),
   outcome: document.querySelector('.combat-result__outcome')?.textContent?.trim()
 }))()`);
 
@@ -393,7 +472,7 @@ const retreat = await evaluate(`(() => ({
   ),
   selectedCount: document.querySelectorAll('.retreat-panel__destinations > button.is-selected').length,
   mayHold: Boolean(document.querySelector('.retreat-panel__hold')),
-  phaseLocked: [...document.querySelectorAll('.phase-switch button')].every((button) => button.disabled),
+  phaseLocked: document.querySelector('.phase-switch-button')?.disabled,
   endTurnLocked: document.querySelector('.end-turn-button')?.disabled
 }))()`);
 if (!retreat.visible || retreat.destinations.length === 0) {
@@ -411,9 +490,9 @@ const retreatResolved = await evaluate(`(() => ({
   visible: Boolean(document.querySelector('.retreat-panel')),
   defenderHex: document.querySelector('.counter[data-unit-id="A-I-1"]')?.dataset.hexId,
   pursuitVisible: Boolean(document.querySelector('.pursuit-panel')),
-  result: document.querySelector('.combat-result__heading > b')?.textContent?.trim(),
+  result: document.querySelector('.combat-result__verdict strong')?.textContent?.trim(),
   outcome: document.querySelector('.combat-result__outcome')?.textContent?.trim(),
-  log: document.querySelector('.dispatch-log li span')?.textContent?.trim()
+  log: document.querySelector('.dispatch-log li p')?.textContent?.trim()
 }))()`);
 if (retreatResolved.defenderHex !== chosenRetreat || !retreatResolved.pursuitVisible) {
   throw new Error(`Retreat did not resolve correctly: ${JSON.stringify({ chosenRetreat, retreatResolved })}`);
@@ -427,7 +506,7 @@ const pursuit = await evaluate(`(() => ({
     (button) => button.textContent?.trim()
   ),
   selectedCount: document.querySelectorAll('.pursuit-panel__candidates > button.is-selected').length,
-  phaseLocked: [...document.querySelectorAll('.phase-switch button')].every((button) => button.disabled),
+  phaseLocked: document.querySelector('.phase-switch-button')?.disabled,
   endTurnLocked: document.querySelector('.end-turn-button')?.disabled
 }))()`);
 if (!pursuit.visible || pursuit.candidates.length !== 2) {
@@ -441,16 +520,81 @@ await wait(180);
 const pursuitResolved = await evaluate(`(() => ({
   visible: Boolean(document.querySelector('.pursuit-panel')),
   destinationUnit: document.querySelector('.counter[data-hex-id="7,4"]')?.dataset.unitId,
-  log: document.querySelector('.dispatch-log li span')?.textContent?.trim(),
-  phaseLocked: [...document.querySelectorAll('.phase-switch button')].every((button) => button.disabled),
+  log: document.querySelector('.dispatch-log li p')?.textContent?.trim(),
+  phaseLocked: document.querySelector('.phase-switch-button')?.disabled,
   endTurnLocked: document.querySelector('.end-turn-button')?.disabled
 }))()`);
 await screenshot("mobile-pursuit-resolved.png");
+
+await installControlledState();
+await clickSelector(".end-turn-button");
+const endTurnConfirmation = await evaluate(`(
+  document.querySelector('.phase-exit-dialog[open] h2')?.textContent?.trim()
+)`);
+if (endTurnConfirmation !== "还有单位可以移动。结束本方回合？") {
+  throw new Error("Ending the turn skipped the movement confirmation.");
+}
+await clickSelector(".phase-exit-dialog[open] button:last-child");
+const handedOff = await evaluate(`(() => {
+  const state = JSON.parse(localStorage.getItem("lobositz-game-v2"));
+  return state.activeSide === "austrian" && state.phase === "move";
+})()`);
+if (!handedOff) throw new Error("Confirming the end of the turn did not pass play.");
+
+await installControlledState({ movedThisTurn: ["P-I-1", "P-I-2", "P-G-1"] });
+await clickSelector(".phase-switch-button");
+const exhaustedMovement = await evaluate(`(
+  !document.querySelector('.phase-exit-dialog[open]') &&
+  document.querySelector('.phase-status strong')?.textContent?.trim() === "战斗阶段"
+)`);
+if (!exhaustedMovement) throw new Error("Exhausted movement did not go straight to combat.");
+
+await installControlledState({ phase: "attack", attackedThisTurn: ["P-I-2"] });
+await clickSelector('.hex-hit[data-hex-id="7,3"]');
+await clickSelector('.hex-hit[data-hex-id="7,4"]');
+await clickSelector(".end-turn-button");
+const combatConfirmation = await evaluate(`(() => ({
+  question: document.querySelector('.phase-exit-dialog[open] h2')?.textContent?.trim(),
+  cancel: document.querySelector('.phase-exit-dialog[open] button')?.textContent?.trim(),
+  phase: document.querySelector('.phase-status strong')?.textContent?.trim()
+}))()`);
+if (
+  combatConfirmation.question !== "还有单位可以攻击。结束本方回合？" ||
+  combatConfirmation.cancel !== "继续战斗" ||
+  combatConfirmation.phase !== "战斗阶段"
+) {
+  throw new Error(`Combat confirmation missing: ${JSON.stringify(combatConfirmation)}`);
+}
+await screenshot("mobile-combat-confirmation.png");
+await clickSelector(".phase-exit-dialog[open] button:first-child");
+const combatContinues = await evaluate(`(
+  !document.querySelector('.phase-exit-dialog[open]') &&
+  document.querySelector('.attack-button:not(:disabled)') !== null &&
+  document.querySelector('.phase-status strong')?.textContent?.trim() === "战斗阶段"
+)`);
+if (!combatContinues) throw new Error("Cancelling did not preserve the selected attack.");
+await clickSelector(".end-turn-button");
+await clickSelector(".phase-exit-dialog[open] button:last-child");
+const combatHandedOff = await evaluate(`(() => {
+  const state = JSON.parse(localStorage.getItem("lobositz-game-v2"));
+  return state.activeSide === "austrian" && state.phase === "move";
+})()`);
+if (!combatHandedOff) throw new Error("Confirming after combat did not pass play.");
+
+await installControlledState({ phase: "attack", defenderHex: "0,0" });
+await clickSelector(".end-turn-button");
+const noLegalAttack = await evaluate(`(
+  !document.querySelector('.phase-exit-dialog[open]') &&
+  document.querySelector('.end-turn-button.is-armed') !== null
+)`);
+if (!noLegalAttack) throw new Error("The combat warning appeared without a legal attack.");
 
 process.stdout.write(
   JSON.stringify(
     {
       initial,
+      keyboardNavigation: { from: keyboardStart, to: keyboardEnd },
+      inspectorHeight: { collapsed: inspectorHeight, expanded: inspectorExpanded },
       deployment,
       savedGame,
       loadConfirmation,
@@ -461,7 +605,15 @@ process.stdout.write(
       deselection,
       enemyUnitInspection,
       movementSelection,
+      touchPreview,
       movement,
+      movementConfirmation,
+      handedOff,
+      exhaustedMovement,
+      combatConfirmation,
+      combatContinues,
+      combatHandedOff,
+      noLegalAttack,
       interaction,
       rolling,
       resolution,

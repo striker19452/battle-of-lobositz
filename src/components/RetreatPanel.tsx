@@ -33,7 +33,7 @@ export function RetreatPanel({
     >
       <header className="retreat-panel__heading">
         <div>
-          <span>{translate(locale, "retreat.pending")}</span>
+          <span>{translate(locale, "retreat.pending", { side: translate(locale, `side.${defender.side}`) })}</span>
           <h2 id="retreat-title">{translate(locale, "retreat.title")}</h2>
         </div>
         <strong>

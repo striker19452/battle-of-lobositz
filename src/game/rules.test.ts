@@ -20,6 +20,7 @@ import {
   getLegalMovePaths,
   getLegalMoves,
   getLineOfSight,
+  getMovementStopReasons,
   getPursuitCandidates,
   resolveAttack,
   resolveRetreatChoice,
@@ -399,10 +400,11 @@ describe("movement", () => {
       )
     };
 
-    const legal = getLegalMoves(isolated, "P-I-1");
+    const legal = getLegalMovePaths(isolated, "P-I-1");
     expect(crossesElevationLine("0,7", "0,8")).toBe(true);
     expect(legal.has("0,8")).toBe(true);
     expect(legal.has("0,9")).toBe(false);
+    expect(getMovementStopReasons(isolated, legal.get("0,8")!)).toContain("elevationLine");
   });
 
   it("allows continued movement when no elevation line is crossed", () => {
@@ -442,6 +444,7 @@ describe("movement", () => {
     const legal = getLegalMovePaths(isolated, "P-I-1");
     expect(legal.get("7,6")).toEqual(["7,5", "7,6"]);
     expect(legal.get("7,7")).toEqual(["7,5", "7,6", "7,7"]);
+    expect(getMovementStopReasons(isolated, legal.get("7,6")!)).toEqual([]);
   });
 
   it("stops after entering a marsh hex away from the bridge", () => {
@@ -459,9 +462,10 @@ describe("movement", () => {
       )
     };
 
-    const legal = getLegalMoves(isolated, "P-I-1");
+    const legal = getLegalMovePaths(isolated, "P-I-1");
     expect(legal.has("4,7")).toBe(true);
     expect(legal.has("4,8")).toBe(false);
+    expect(getMovementStopReasons(isolated, legal.get("4,7")!)).toContain("marsh");
   });
 });
 

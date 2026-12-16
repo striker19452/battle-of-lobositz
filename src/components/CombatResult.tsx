@@ -1,9 +1,10 @@
-import type { AttackResolution, Locale } from "../game/types";
+import type { AttackResolution, HexId, Locale, Unit } from "../game/types";
 import { translate } from "../i18n";
 
 export interface CombatReport {
-  attackerIds: string[];
-  defenderId: string;
+  attackers: Unit[];
+  defender: Unit;
+  targetHex: HexId;
   resolution: AttackResolution;
 }
 
@@ -23,28 +24,17 @@ function Formula({
   total: number;
 }) {
   return (
-    <div className="combat-formula">
-      <h3>{label}</h3>
-      <div className="combat-equation">
-        {terms.map((term, index) => (
-          <div className="combat-equation__part" key={term.key}>
-            {index > 0 && (
-              <span className="combat-equation__operator" aria-hidden="true">
-                +
-              </span>
-            )}
-            <span className="combat-equation__term">
-              <b>{term.value}</b>
-              <small>{term.label}</small>
-            </span>
+    <section className="combat-formula">
+      <h3>{label} <strong>{total}</strong></h3>
+      <dl>
+        {terms.map(({ key, label, value }) => (
+          <div key={key}>
+            <dt>{label}</dt>
+            <dd>{value}</dd>
           </div>
         ))}
-        <span className="combat-equation__operator" aria-hidden="true">
-          =
-        </span>
-        <strong className="combat-equation__total">{total}</strong>
-      </div>
-    </div>
+      </dl>
+    </section>
   );
 }
 
@@ -55,7 +45,10 @@ export function CombatResult({
   locale: Locale;
   report: CombatReport;
 }) {
-  const { resolution } = report;
+  const { attackers, defender, targetHex, resolution } = report;
+  const attackerSide = attackers[0].side;
+  const attackerIds = attackers.map(({ id }) => id).join(" + ");
+  const margin = resolution.attackTotal - resolution.defenseTotal;
   const defenseTerms: FormulaTerm[] = [
     {
       key: "base",
@@ -90,15 +83,39 @@ export function CombatResult({
       aria-live="polite"
     >
       <header className="combat-result__heading">
-        <div>
-          <span>{translate(locale, "combat.title")}</span>
-          <strong>
-            {report.attackerIds.join(" + ")} → {report.defenderId}
-          </strong>
+        <img
+          className="combat-result__etching"
+          src={`${import.meta.env.BASE_URL}assets/lobositz-dispatch.webp`}
+          alt=""
+        />
+        <h2>{translate(locale, "combat.title")}</h2>
+        <div className="combat-result__opponents">
+          <span className="combat-result__unit">
+            <i className={`side-mark side-mark--${attackerSide}`} role="img" aria-label={translate(locale, `side.${attackerSide}`)} />
+            {attackerIds}
+          </span>
+          <span aria-hidden="true">→</span>
+          <span className="combat-result__unit">
+            <i className={`side-mark side-mark--${defender.side}`} role="img" aria-label={translate(locale, `side.${defender.side}`)} />
+            {defender.id}
+          </span>
+          <span className="combat-result__hex">{translate(locale, "terrain.hex", { id: targetHex })}</span>
         </div>
-        <b>{translate(locale, `combat.result.${resolution.outcome}`)}</b>
       </header>
 
+      <div className="combat-result__verdict">
+        <div>
+          <strong>{translate(locale, `combat.result.${resolution.outcome}`)}</strong>
+          <span>{translate(locale, "combat.margin", {
+            value: new Intl.NumberFormat(locale, { signDisplay: "exceptZero" }).format(margin)
+          })}</span>
+        </div>
+        <p className="combat-result__outcome">
+          {translate(locale, `combat.reason.${resolution.outcomeReason}`, {
+            hex: resolution.retreatHex ?? ""
+          })}
+        </p>
+      </div>
       <div className="combat-result__formulas">
         <Formula
           label={translate(locale, "combat.attack")}
@@ -123,11 +140,6 @@ export function CombatResult({
         />
       </div>
 
-      <p className="combat-result__outcome">
-        {translate(locale, `combat.reason.${resolution.outcomeReason}`, {
-          hex: resolution.retreatHex ?? ""
-        })}
-      </p>
     </section>
   );
 }

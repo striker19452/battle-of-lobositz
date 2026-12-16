@@ -54,7 +54,7 @@ export function PursuitPanel({
                 <span>
                   <strong>{translate(locale, `unit.${unit.kind}`)}</strong>
                   <small>
-                    {unit.id} · {unit.hexId} → {destination}
+                    {unit.id} · {unit.hexId}
                   </small>
                 </span>
               </span>

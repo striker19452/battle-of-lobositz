@@ -4,21 +4,25 @@ import {
   CombatResult,
   type CombatReport
 } from "./components/CombatResult";
-import { DiceRoll, type DiceRollState } from "./components/DiceRoll";
-import { GameBoard, type CounterMoveAnimation } from "./components/GameBoard";
+import { DiceRoll } from "./components/DiceRoll";
+import { DispatchLog } from "./components/DispatchLog";
+import { GameBoard, type CounterMoveAnimation, type MapLocation } from "./components/GameBoard";
 import { GameGuide } from "./components/GameGuide";
 import { MusicToggle } from "./components/MusicToggle";
+import { ObjectiveBriefing } from "./components/ObjectiveBriefing";
 import { PursuitPanel } from "./components/PursuitPanel";
 import { RetreatPanel } from "./components/RetreatPanel";
 import { SetupDialog } from "./components/SetupDialog";
+import { UnitGlyph } from "./components/UnitGlyph";
 import { VictoryPanel } from "./components/VictoryPanel";
-import { getTurnGuidance } from "./game/guidance";
+import { getTurnGuidance, suggestAttack } from "./game/guidance";
 import { getNeighborIds } from "./game/hex";
 import { BOARD_BY_ID } from "./game/scenario";
 import {
   applyStartOfTurnRules,
   gameReducer,
   getLegalMovePaths,
+  getMovementStopReasons,
   getUnit,
   getUnitAt,
   resolveAttack,
@@ -32,6 +36,7 @@ import {
 import { crossesElevationLine } from "./game/terrainEdges";
 import type {
   GameOptions,
+  GamePhase,
   GameState,
   HexId,
   Locale,
@@ -45,6 +50,11 @@ import { useBackgroundMusic } from "./audio/useBackgroundMusic";
 const SAVE_KEY = "lobositz-game-v2";
 const MANUAL_SAVE_KEY = "lobositz-manual-save-v1";
 const TURN_GUIDE_KEY = "lobositz-turn-guide-v1";
+const LOCALE_KEY = "lobositz-locale";
+const TURN_PHASES = [
+  { phase: "move", label: "phase.moveUsage", capacity: 3, field: "movedThisTurn" },
+  { phase: "attack", label: "phase.attackUsage", capacity: 2, field: "attackedThisTurn" }
+] as const;
 
 interface ManualSave {
   version: 1;
@@ -53,9 +63,27 @@ interface ManualSave {
 }
 
 type SaveNotice = "saved" | "loaded" | "invalid" | "failed" | null;
+type PhaseExit = "enterCombat" | "endTurn";
 
 function localizedSide(locale: Locale, side: Side): string {
   return translate(locale, `side.${side}`);
+}
+
+function readPreference(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalValue(key: string, value: string): boolean {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isGameState(value: unknown): value is GameState {
@@ -131,14 +159,22 @@ function readManualSave(): ManualSave | null {
 }
 
 function UnitSummary({ unit, locale }: { unit: Unit; locale: Locale }) {
+  const name = translate(locale, `unit.${unit.kind}`);
   return (
     <div className="unit-summary">
-      <div>
-        <span className={`side-mark side-mark--${unit.side}`} aria-hidden="true" />
-        <strong>{translate(locale, `unit.${unit.kind}`)}</strong>
+      <div className="unit-summary__identity" data-side={unit.side}>
+        <svg className="unit-summary__emblem" viewBox="8 8 70 58" aria-hidden="true">
+          <UnitGlyph kind={unit.kind} />
+        </svg>
+        <div>
+          <strong>{name}</strong>
+          <small>
+            {localizedSide(locale, unit.side)} · {translate(locale, `status.${unit.status}`)}
+          </small>
+        </div>
         <span>{unit.id}</span>
       </div>
-      <div className="stat-row" aria-label={translate(locale, `unit.${unit.kind}`)}>
+      <dl className="stat-row" aria-label={name}>
         {(
           [
             ["attack", unit.stats.attack],
@@ -147,12 +183,12 @@ function UnitSummary({ unit, locale }: { unit: Unit; locale: Locale }) {
             ["defense", unit.stats.defense]
           ] as const
         ).map(([key, value]) => (
-          <span key={key}>
-            <small>{translate(locale, `stat.${key}`)}</small>
-            <b>{value}</b>
-          </span>
+          <div key={key}>
+            <dt>{translate(locale, `stat.${key}`)}</dt>
+            <dd>{value}</dd>
+          </div>
         ))}
-      </div>
+      </dl>
     </div>
   );
 }
@@ -161,13 +197,15 @@ export default function App() {
   const [state, dispatch] = useReducer(gameReducer, undefined, loadSavedState);
   const backgroundMusic = useBackgroundMusic();
   const [locale, setLocale] = useState<Locale>(() =>
-    localStorage.getItem("lobositz-locale") === "en" ? "en" : "zh-CN"
+    readPreference(LOCALE_KEY) === "en" ? "en" : "zh-CN"
   );
   const [selectedUnitIds, setSelectedUnitIds] = useState<string[]>([]);
   const [targetUnitId, setTargetUnitId] = useState<string | null>(null);
   const [inspectedHexId, setInspectedHexId] = useState<HexId | null>(null);
+  const [mapLocation, setMapLocation] = useState<MapLocation>();
+  const [phaseExit, setPhaseExit] = useState<PhaseExit | null>(null);
   const [endTurnArmed, setEndTurnArmed] = useState(false);
-  const [diceRoll, setDiceRoll] = useState<DiceRollState | null>(null);
+  const [rollingDie, setRollingDie] = useState<number | null>(null);
   const [combatReport, setCombatReport] = useState<CombatReport | null>(null);
   const [attackImpact, setAttackImpact] = useState<AttackImpactState | null>(null);
   const [unitLayerKey, setUnitLayerKey] = useState(0);
@@ -176,15 +214,19 @@ export default function App() {
   const [pursuitUnitId, setPursuitUnitId] = useState<string | null>(null);
   const [manualSave, setManualSave] = useState<ManualSave | null>(readManualSave);
   const [saveNotice, setSaveNotice] = useState<SaveNotice>(null);
+  const [autoSaveAvailable, setAutoSaveAvailable] = useState(true);
   const [loadArmed, setLoadArmed] = useState(false);
+  const [inspectorExpanded, setInspectorExpanded] = useState(false);
   const [victoryVisible, setVictoryVisible] = useState(Boolean(state.winner));
   const [setupFlow, setSetupFlow] = useState<
     "required" | "optional" | null
   >(() => (readAutoSavedState() ? null : "required"));
   const [guideEnabled, setGuideEnabled] = useState(
-    () => localStorage.getItem(TURN_GUIDE_KEY) === "on"
+    () => readPreference(TURN_GUIDE_KEY) === "on"
   );
   const [justHandedOff, setJustHandedOff] = useState(false);
+  const phaseExitDialogRef = useRef<HTMLDialogElement>(null);
+  const boardRef = useRef<SVGSVGElement>(null);
   const endTurnTimer = useRef<number | null>(null);
   const diceTimer = useRef<number | null>(null);
   const loadTimer = useRef<number | null>(null);
@@ -192,14 +234,18 @@ export default function App() {
   const combatResultRef = useRef<HTMLDivElement | null>(null);
   const retreatRef = useRef<HTMLDivElement | null>(null);
   const pursuitRef = useRef<HTMLDivElement | null>(null);
+  const dispatchLogRef = useRef<HTMLDivElement | null>(null);
+  const savePanelRef = useRef<HTMLElement | null>(null);
   const unitInfoRef = useRef<HTMLElement | null>(null);
   const rulingRef = useRef<HTMLElement | null>(null);
   const terrainRef = useRef<HTMLElement | null>(null);
-  const isRolling = diceRoll?.phase === "rolling";
+  const isRolling = rollingDie !== null;
   const attackBusy = isRolling || attackImpact !== null;
   const pendingRetreat = attackImpact ? null : state.pendingRetreat;
   const pendingPursuit = attackImpact ? null : state.pendingPursuit;
   const decisionPending = Boolean(pendingRetreat || pendingPursuit);
+  const turnActionsLocked = attackBusy || decisionPending || Boolean(state.winner);
+  const isMoving = state.phase === "move";
   const retreatKey = pendingRetreat
     ? `${pendingRetreat.defenderId}:${pendingRetreat.destinations.join(",")}`
     : "";
@@ -208,18 +254,25 @@ export default function App() {
     : "";
 
   useEffect(() => {
-    localStorage.setItem("lobositz-locale", locale);
+    writeLocalValue(LOCALE_KEY, locale);
     document.documentElement.lang = locale;
   }, [locale]);
 
   useEffect(() => {
     if (setupFlow === "required") return;
-    localStorage.setItem(SAVE_KEY, JSON.stringify(state));
+    setAutoSaveAvailable(writeLocalValue(SAVE_KEY, JSON.stringify(state)));
   }, [setupFlow, state]);
 
   useEffect(() => {
-    localStorage.setItem(TURN_GUIDE_KEY, guideEnabled ? "on" : "off");
+    writeLocalValue(TURN_GUIDE_KEY, guideEnabled ? "on" : "off");
   }, [guideEnabled]);
+
+  useEffect(() => {
+    const dialog = phaseExitDialogRef.current;
+    if (!phaseExit || !dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [phaseExit]);
 
   useEffect(() => {
     if (state.winner) setVictoryVisible(true);
@@ -256,7 +309,7 @@ export default function App() {
     setSelectedUnitIds([]);
     setTargetUnitId(null);
     setEndTurnArmed(false);
-    setDiceRoll(null);
+    setRollingDie(null);
     setCombatReport(null);
     setLoadArmed(false);
   }, [state.activeSide, state.turn]);
@@ -307,15 +360,15 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (diceRoll?.phase !== "rolling") return;
+    if (!isRolling) return;
     const frame = window.requestAnimationFrame(() => {
       diceRef.current?.scrollIntoView({ block: "nearest", behavior: "auto" });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [diceRoll?.phase]);
+  }, [isRolling]);
 
   useEffect(() => {
-    if (!combatReport) return;
+    if (!combatReport || pendingRetreat || pendingPursuit) return;
     const frame = window.requestAnimationFrame(() => {
       combatResultRef.current?.scrollIntoView({
         block: "nearest",
@@ -323,10 +376,10 @@ export default function App() {
       });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [combatReport]);
+  }, [combatReport, pendingRetreat, pendingPursuit]);
 
   useEffect(() => {
-    if (!inspectedHexId || diceRoll || combatReport) return;
+    if (!inspectedHexId || isRolling || combatReport) return;
     const occupyingUnit = getUnitAt(state, inspectedHexId);
     if (
       !occupyingUnit ||
@@ -338,12 +391,12 @@ export default function App() {
       unitInfoRef.current?.scrollIntoView({ block: "nearest", behavior: "auto" });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [combatReport, diceRoll, inspectedHexId, selectedUnitIds.length, state, targetUnitId]);
+  }, [combatReport, isRolling, inspectedHexId, selectedUnitIds.length, state, targetUnitId]);
 
   useEffect(() => {
     if (
       !inspectedHexId ||
-      diceRoll !== null ||
+      isRolling ||
       combatReport !== null ||
       getUnitAt(state, inspectedHexId) !== undefined ||
       (targetUnitId !== null && selectedUnitIds.length > 0)
@@ -354,7 +407,7 @@ export default function App() {
       terrainRef.current?.scrollIntoView({ block: "nearest", behavior: "auto" });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [combatReport, diceRoll, inspectedHexId, selectedUnitIds.length, state, targetUnitId]);
+  }, [combatReport, isRolling, inspectedHexId, selectedUnitIds.length, state, targetUnitId]);
 
   const selectedUnits = selectedUnitIds
     .map((id) => getUnit(state, id))
@@ -455,15 +508,13 @@ export default function App() {
   },
     [guideEnabled, setupFlow, state, selectedUnitIds, canRoll, isRolling, endTurnArmed, justHandedOff]
   );
-  const guideShowsAttackButton = guidance?.action === "roll" || guidance?.hint === "rolling";
-
   useEffect(() => {
-    if (!targetUnitId || selectedUnitIds.length === 0 || guideShowsAttackButton) return;
+    if (!targetUnitId || selectedUnitIds.length === 0 || canRoll) return;
     const frame = window.requestAnimationFrame(() => {
       rulingRef.current?.scrollIntoView({ block: "nearest", behavior: "auto" });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [guideShowsAttackButton, selectedUnitIds.length, targetUnitId]);
+  }, [canRoll, selectedUnitIds, targetUnitId]);
 
   function animateUnitMove(unitId: string, path: readonly HexId[], keepPreview: boolean) {
     const animation: CounterMoveAnimation = {
@@ -482,6 +533,7 @@ export default function App() {
   }
 
   function activateHex(hexId: HexId, keepMovePreview = false) {
+    setMapLocation(undefined);
     setInspectedHexId(hexId);
     if (attackBusy || state.winner) return;
     setJustHandedOff(false);
@@ -511,7 +563,6 @@ export default function App() {
         setSelectedUnitIds((current) =>
           current.filter((id) => id !== unitId)
         );
-        setInspectedHexId(null);
       } else if (state.phase === "move") {
         setSelectedUnitIds([unitId]);
       } else {
@@ -536,7 +587,6 @@ export default function App() {
       state.phase === "attack" || !selectedUnit ? occupyingUnit?.id ?? null : null;
     if (nextTargetUnitId !== null && nextTargetUnitId === targetUnitId) {
       setTargetUnitId(null);
-      setInspectedHexId(null);
       return;
     }
     setTargetUnitId(nextTargetUnitId);
@@ -553,18 +603,20 @@ export default function App() {
       return;
     }
     const attackerIds = [...selectedUnitIds];
+    const attackers = selectedUnits;
     const defender = targetUnit;
+    const targetHex = targetUnit.hexId;
     const defenderId = defender.id;
     const die = Math.floor(Math.random() * 6) + 1;
     const resolution = resolveAttack(state, attackerIds, defenderId, die);
     if (!resolution) return;
-    const impactKind = selectedUnits.every((unit) =>
+    const impactKind = attackers.every((unit) =>
       unit.kind === "cavalry" || unit.kind === "lightCavalry"
-    ) ? "saber" : "blast";
+    ) ? "saber" : attackers.some((unit) => unit.kind === "artillery") ? "cannon" : "volley";
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const rollDuration = reducedMotion.matches ? 120 : 900;
     setCombatReport(null);
-    setDiceRoll({ phase: "rolling", value: die });
+    setRollingDie(die);
     if (diceTimer.current) window.clearTimeout(diceTimer.current);
     diceTimer.current = window.setTimeout(() => {
       dispatch({
@@ -573,9 +625,14 @@ export default function App() {
         defenderId,
         die
       });
-      setDiceRoll({ phase: "result", value: die });
-      setCombatReport({ attackerIds, defenderId, resolution });
-      const impact = { kind: impactKind, defender } as const;
+      setRollingDie(null);
+      setCombatReport({ attackers, defender, targetHex, resolution });
+      const impact = {
+        kind: impactKind,
+        defender,
+        effective: resolution.outcome !== "noEffect",
+        lines: attackValidation.lineOfSights
+      } as const;
       const finishImpact = () => setAttackImpact(null);
       setAttackImpact({
         ...impact,
@@ -594,13 +651,34 @@ export default function App() {
     }, rollDuration);
   }
 
+  function hasMovementRemaining() {
+    return state.units.some((unit) => getLegalMovePaths(state, unit.id).size > 0);
+  }
+
+  function changePhase(phase: GamePhase) {
+    dispatch({ type: "setPhase", phase });
+    setJustHandedOff(false);
+    setEndTurnArmed(false);
+    setSelectedUnitIds([]);
+    setTargetUnitId(null);
+    setRollingDie(null);
+    setCombatReport(null);
+  }
+
+  function togglePhase() {
+    if (isMoving && hasMovementRemaining()) {
+      setPhaseExit("enterCombat");
+      return;
+    }
+    changePhase(isMoving ? "attack" : "move");
+  }
+
   function armOrEndTurn() {
-    if (
-      attackBusy ||
-      decisionPending ||
-      state.winner ||
-      state.prussianEngagementRequired
-    ) return;
+    if (turnActionsLocked || state.prussianEngagementRequired) return;
+    if (isMoving ? hasMovementRemaining() : suggestAttack(state) !== null) {
+      setPhaseExit("endTurn");
+      return;
+    }
     if (!endTurnArmed) {
       setEndTurnArmed(true);
       if (endTurnTimer.current) window.clearTimeout(endTurnTimer.current);
@@ -609,23 +687,32 @@ export default function App() {
       }
       return;
     }
-    if (endTurnTimer.current) window.clearTimeout(endTurnTimer.current);
+    endTurn();
+  }
+
+  function endTurn() {
+    if (endTurnTimer.current) {
+      window.clearTimeout(endTurnTimer.current);
+      endTurnTimer.current = null;
+    }
     setEndTurnArmed(false);
-    setDiceRoll(null);
+    setRollingDie(null);
     setCombatReport(null);
     setJustHandedOff(guideEnabled);
     dispatch({ type: "endTurn" });
   }
 
   function clearTransientUi() {
+    setInspectorExpanded(false);
     setUnitLayerKey((current) => current + 1);
     setUnitMoveAnimations(new Map());
     setSelectedUnitIds([]);
     setTargetUnitId(null);
     setInspectedHexId(null);
+    setMapLocation(undefined);
     setEndTurnArmed(false);
     setJustHandedOff(false);
-    setDiceRoll(null);
+    setRollingDie(null);
     setCombatReport(null);
     setAttackImpact(null);
   }
@@ -761,33 +848,59 @@ export default function App() {
             ? "panel.move.disordered"
             : "panel.move.blocked")
     : null;
-  const rulingText = attackValidation
+  const rulingDistance = attackValidation?.lineOfSights[attackValidation.rejectedAttackerIndex ?? 0]?.distance ?? 0;
+  const attackRuling = attackValidation
     ? translate(locale, attackValidation.key, {
         attack: attackValidation.attackFactor,
-        distance: Math.max(
-          ...attackValidation.lineOfSights.map((lineOfSight) => lineOfSight.distance)
-        )
+        distance: translate(locale, rulingDistance === 1 ? "sight.distance.one" : "sight.distance", {
+          count: rulingDistance
+        })
       })
+    : null;
+  const rejectedAttacker = attackValidation?.rejectedAttackerIndex === undefined
+    ? undefined
+    : selectedUnits[attackValidation.rejectedAttackerIndex];
+  const rulingText = attackRuling
+    ? selectedUnits.length > 1 && rejectedAttacker
+      ? translate(locale, "attack.rulingByUnit", { unit: rejectedAttacker.id, reason: attackRuling })
+      : attackRuling
     : movementRuling
       ? translate(locale, movementRuling, { count: legalMovePaths.size })
-      : null;
+      : translate(locale, "panel.selectTarget");
   const attackLabel = isRolling
     ? "dice.rolling"
-    : guideShowsAttackButton
-      ? "onboarding.rollButton"
-      : canRoll
-        ? selectedUnits.length === 2 ? "panel.combinedAttack" : "panel.attack"
-        : "panel.attackUnavailable";
-  const attackButton = targetUnit && selectedUnit ? (
+    : selectedUnits.length === 2 ? "panel.combinedAttack" : "panel.attack";
+  const attackButton = targetUnit && canRoll ? (
     <button
       type="button"
       className="attack-button"
-      disabled={!canRoll || attackBusy}
+      disabled={attackBusy}
       onClick={performAttack}
     >
       {translate(locale, attackLabel, { attack: attackValidation?.attackFactor ?? 0 })}
     </button>
   ) : null;
+  const pendingOrder = pendingRetreat && retreatingDefender
+    ? { kind: "retreat", side: retreatingDefender.side, ref: retreatRef }
+    : pendingPursuit
+      ? { kind: "pursuit", side: state.activeSide, ref: pursuitRef }
+      : null;
+  const actingSide = pendingOrder?.side ?? state.activeSide;
+
+  function focusPanel(panel: HTMLElement | null, expand = false) {
+    if (!panel) return;
+    if (expand) setInspectorExpanded(true);
+    window.requestAnimationFrame(() => {
+      panel.focus({ preventScroll: true });
+      panel.scrollIntoView({ block: "start", behavior: "auto" });
+    });
+  }
+
+  function locateOnBoard(location: MapLocation) {
+    setMapLocation(location);
+    setInspectorExpanded(false);
+    boardRef.current?.focus({ preventScroll: true });
+  }
 
   return (
     <div className="app-shell">
@@ -797,7 +910,7 @@ export default function App() {
           <h1>{translate(locale, "app.title")}</h1>
         </div>
         <div
-          className={`turn-readout ${state.winner ? "is-victory" : ""}`}
+          className={`turn-readout turn-readout--${state.winner ?? actingSide}${state.winner ? " is-victory" : ""}`}
           aria-live={state.winner ? "assertive" : "polite"}
         >
           <strong>
@@ -813,9 +926,9 @@ export default function App() {
             </button>
           ) : (
             <span>
-              <i className={`side-mark side-mark--${state.activeSide}`} />
-              {translate(locale, "turn.active", {
-                side: localizedSide(locale, state.activeSide)
+              <i className={`side-mark side-mark--${actingSide}`} aria-hidden="true" />
+              {translate(locale, pendingOrder ? "turn.deciding" : "turn.active", {
+                side: localizedSide(locale, actingSide)
               })}
             </span>
           )}
@@ -840,47 +953,72 @@ export default function App() {
         </div>
       </header>
 
-      <main className="game-layout">
+      <main className="game-layout" data-inspector-expanded={inspectorExpanded || undefined}>
         <div className={`battlefield-column${guidance ? " is-guided" : ""}`}>
-          <nav className="phase-bar" aria-label={translate(locale, "phase.actions")}>
-            <div className="phase-switch">
-              {(["move", "attack"] as const).map((phase) => (
-                <button
-                  key={phase}
-                  type="button"
-                  className={[
-                    state.phase === phase ? "is-active" : "",
-                    phase === "attack" && guidance?.action === "attackPhase" ? "is-guide-action" : ""
-                  ].join(" ")}
-                  aria-pressed={state.phase === phase}
-                  disabled={
-                    attackBusy ||
-                    decisionPending ||
-                    Boolean(state.winner) ||
-                    (phase === "attack" &&
-                      state.prussianEngagementRequired) ||
-                    (phase === "move" && state.attackedThisTurn.length > 0)
-                  }
-                  onClick={() => {
-                    dispatch({ type: "setPhase", phase });
-                    setJustHandedOff(false);
-                    setEndTurnArmed(false);
-                    setSelectedUnitIds([]);
-                    setTargetUnitId(null);
-                    setDiceRoll(null);
-                    setCombatReport(null);
-                  }}
-                >
-                  <span>{translate(locale, `phase.${phase}`)}</span>
-                  <small>
-                    {phase === "move"
-                      ? `${state.movedThisTurn.length}/3`
-                      : `${state.attackedThisTurn.length}/2`}
-                  </small>
-                </button>
-              ))}
+          <nav
+            className="phase-bar"
+            data-phase={state.winner ? "finished" : state.phase}
+            aria-label={translate(locale, "phase.actions")}
+          >
+            <div className="phase-track">
+              {state.winner ? (
+                <div className="phase-status phase-track__station" role="status">
+                  <strong>{translate(locale, "phase.finished")}</strong>
+                </div>
+              ) : TURN_PHASES.map(({ phase, label, capacity, field }) => {
+                const current = state.phase === phase;
+                const used = state[field].length;
+                return (
+                  <div
+                    key={phase}
+                    className={`phase-track__station${current ? " phase-status" : ""}`}
+                    data-station={phase}
+                    aria-current={current ? "step" : undefined}
+                    role={current ? "status" : undefined}
+                  >
+                    <strong>{translate(locale, `phase.${phase}`)}</strong>
+                    <small>
+                      <span className="phase-status__slots" aria-hidden="true">
+                        {Array.from({ length: capacity }, (_, slot) => (
+                          <i key={slot} className={slot < used ? "is-used" : undefined} />
+                        ))}
+                      </span>
+                      {translate(locale, label, { count: used })}
+                    </small>
+                  </div>
+                );
+              })}
             </div>
-            <div className="phase-actions">
+            {pendingOrder ? (
+              <button
+                type="button"
+                className="decision-jump"
+                data-side={pendingOrder.side}
+                aria-controls={`${pendingOrder.kind}-decision`}
+                onClick={() => focusPanel(pendingOrder.ref.current, true)}
+              >
+                <i className={`side-mark side-mark--${pendingOrder.side}`} aria-hidden="true" />
+                <span>
+                  <small>{localizedSide(locale, pendingOrder.side)}</small>
+                  <strong>{translate(locale, `dispatch.decision.${pendingOrder.kind}`)}</strong>
+                </span>
+                <span aria-hidden="true">↳</span>
+              </button>
+            ) : null}
+            <div className="phase-actions" hidden={Boolean(pendingOrder || state.winner)}>
+              {!state.winner && (
+                <button
+                  type="button"
+                  className={`phase-switch-button ${guidance?.action === "attackPhase" ? "is-guide-action" : ""}`}
+                  disabled={
+                    turnActionsLocked ||
+                    (isMoving ? state.prussianEngagementRequired : state.attackedThisTurn.length > 0)
+                  }
+                  onClick={togglePhase}
+                >
+                  {translate(locale, isMoving ? "phase.endMovement" : "phase.backToMove")}
+                </button>
+              )}
               {!state.winner && (
                 <button
                   type="button"
@@ -899,12 +1037,7 @@ export default function App() {
               <button
                 type="button"
                 className={`end-turn-button ${endTurnArmed ? "is-armed" : ""} ${guidance?.action === "end" ? "is-guide-action" : ""}`}
-                disabled={
-                  attackBusy ||
-                  decisionPending ||
-                  Boolean(state.winner) ||
-                  state.prussianEngagementRequired
-                }
+                disabled={turnActionsLocked || state.prussianEngagementRequired}
                 onClick={armOrEndTurn}
               >
                 {translate(locale, endTurnArmed ? "turn.confirm" : "turn.end")}
@@ -912,17 +1045,17 @@ export default function App() {
             </div>
           </nav>
 
-          <div>
+          <div className="battlefield-feedback">
             <div id="turn-guidance" hidden={!guidance}>
               {guidance && (
-                <div className="turn-guide">
+                <div className="turn-guide" data-step={guidance.step}>
+                  <span className="turn-guide__marker" aria-hidden="true" />
                   <div className="turn-guide__copy" role="status">
-                    <strong>{translate(locale, `onboarding.step.${guidance.step}`)}</strong>
                     <p>{translate(locale, `onboarding.hint.${guidance.hint}`, {
                       side: localizedSide(locale, state.activeSide)
                     })}</p>
                   </div>
-                  {guideShowsAttackButton && attackButton}
+                  {attackButton}
                 </div>
               )}
             </div>
@@ -932,9 +1065,23 @@ export default function App() {
                 <span>{translate(locale, "engagement.required.body")}</span>
               </div>
             )}
+            {!guidance && targetUnit && attackValidation && (
+              <div className="combat-command">
+                <p role="status">
+                  {canRoll
+                    ? translate(locale, "panel.attackTarget", {
+                        unit: translate(locale, `unit.${targetUnit.kind}`),
+                        hex: targetUnit.hexId ?? ""
+                      })
+                    : rulingText}
+                </p>
+                {attackButton}
+              </div>
+            )}
           </div>
 
           <GameBoard
+            boardRef={boardRef}
             locale={locale}
             units={state.units}
             unitLayerKey={unitLayerKey}
@@ -947,7 +1094,10 @@ export default function App() {
             attackImpact={attackImpact}
             inspectedHexId={inspectedHexId}
             guidedHexId={guidance?.hexId}
+            mapLocation={mapLocation}
+            onClearMapLocation={() => setMapLocation(undefined)}
             legalMovePaths={legalMovePaths}
+            getMoveStopReasons={(path) => getMovementStopReasons(state, path)}
             lineOfSights={attackValidation?.lineOfSights ?? []}
             retreatOrigin={pendingRetreat?.origin ?? null}
             retreatDestinations={pendingRetreat?.destinations ?? []}
@@ -959,42 +1109,59 @@ export default function App() {
           />
         </div>
 
-        <aside className="inspector">
-          <div className="inspector__eyebrow">
-            <span>{translate(locale, "app.prototype")}</span>
-            <span>v1.1</span>
-          </div>
-
-          <section
+        <aside className="inspector" aria-labelledby="game-intelligence-title">
+          <header className="game-intelligence__heading">
+            <h2 id="game-intelligence-title">{translate(locale, "panel.gameInfo")}</h2>
+            <div>
+              <button
+                type="button"
+                aria-controls="dispatch-log-anchor"
+                onClick={() => focusPanel(dispatchLogRef.current, true)}
+              >
+                {translate(locale, "panel.logShortcut")}
+              </button>
+              <button
+                type="button"
+                aria-controls="save-panel"
+                onClick={() => focusPanel(savePanelRef.current, true)}
+              >
+                {translate(locale, "panel.saveShortcut")}
+              </button>
+              <button
+                type="button"
+                className="inspector-resize"
+                aria-expanded={inspectorExpanded}
+                aria-controls="inspector-content"
+                onClick={() => setInspectorExpanded(!inspectorExpanded)}
+              >
+                {translate(locale, inspectorExpanded ? "panel.collapse" : "panel.expand")}
+              </button>
+            </div>
+          </header>
+          <div className="inspector__scroll" id="inspector-content">
+          <div
             className={`game-intelligence ${
               pendingRetreat || pendingPursuit ? "has-pending-decision" : ""
             }`}
-            aria-labelledby="game-intelligence-title"
           >
-            <header className="game-intelligence__heading">
-              <div>
-                <span>{translate(locale, "panel.gameInfoScope")}</span>
-                <h2 id="game-intelligence-title">
-                  {translate(locale, "panel.gameInfo")}
-                </h2>
-              </div>
-              <i aria-hidden="true">⌖</i>
-            </header>
 
             <div className="game-intelligence__body">
-          {diceRoll && (
+          <div className="game-intelligence__focus">
+          {rollingDie !== null && (
             <div ref={diceRef} className="dice-roll-anchor">
-              <DiceRoll locale={locale} roll={diceRoll} />
-              {combatReport && (
-                <div ref={combatResultRef} className="combat-result-anchor">
-                  <CombatResult locale={locale} report={combatReport} />
-                </div>
-              )}
+              <DiceRoll locale={locale} value={rollingDie} />
             </div>
           )}
 
           {pendingRetreat && retreatingDefender && (
-            <div ref={retreatRef} className="retreat-panel-anchor">
+            <div
+              ref={retreatRef}
+              id="retreat-decision"
+              className="retreat-panel-anchor"
+              tabIndex={-1}
+              role="group"
+              aria-labelledby="retreat-title"
+            >
               <RetreatPanel
                 locale={locale}
                 defender={retreatingDefender}
@@ -1010,7 +1177,14 @@ export default function App() {
           )}
 
           {pendingPursuit && (
-            <div ref={pursuitRef} className="pursuit-panel-anchor">
+            <div
+              ref={pursuitRef}
+              id="pursuit-decision"
+              className="pursuit-panel-anchor"
+              tabIndex={-1}
+              role="group"
+              aria-labelledby="pursuit-title"
+            >
               <PursuitPanel
                 locale={locale}
                 destination={pendingPursuit.destination}
@@ -1020,6 +1194,12 @@ export default function App() {
                 onConfirm={confirmPursuit}
                 onSkip={skipPursuit}
               />
+            </div>
+          )}
+
+          {combatReport && (
+            <div ref={combatResultRef} className="combat-result-anchor">
+              <CombatResult locale={locale} report={combatReport} />
             </div>
           )}
 
@@ -1092,7 +1272,22 @@ export default function App() {
               >
                 <h2>{translate(locale, "panel.rules")}</h2>
                 <p>{rulingText}</p>
-                {!guideShowsAttackButton && attackButton}
+                {attackValidation && attackValidation.lineOfSights.length > 1 && (
+                  <ul className="sight-summary" aria-label={translate(locale, "sight.title")}>
+                    {attackValidation.lineOfSights.map((sight, index) => {
+                      const status = !sight.inRange ? "range" : sight.visible ? "clear" : "blocked";
+                      const distance = translate(locale, sight.distance === 1 ? "sight.distance.one" : "sight.distance", {
+                        count: sight.distance
+                      });
+                      return (
+                        <li key={selectedUnitIds[index]} data-sight={status}>
+                          <span>{selectedUnitIds[index]}</span>
+                          <span>{translate(locale, `sight.${status}`, { distance })}</span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
               </section>
             </>
           ) : inspectedUnit ? (
@@ -1102,11 +1297,6 @@ export default function App() {
             >
               <h2>{translate(locale, "panel.unitInfo")}</h2>
               <UnitSummary unit={inspectedUnit} locale={locale} />
-              <p className="unit-inspection__context">
-                {localizedSide(locale, inspectedUnit.side)}
-                <span aria-hidden="true"> · </span>
-                {translate(locale, `status.${inspectedUnit.status}`)}
-              </p>
               {inspectedUnit.hexId && (
                 <p className="terrain-line">
                   {BOARD_BY_ID.get(inspectedUnit.hexId)?.terrain
@@ -1117,9 +1307,10 @@ export default function App() {
             </section>
           ) : (
             <section className="empty-selection">
-              <div className="empty-selection__hex" aria-hidden="true">⌬</div>
-              <h2>{translate(locale, "panel.noSelection")}</h2>
-              <p>{translate(locale, `panel.noSelection.${state.phase}`, {
+              <h2>{translate(locale, state.winner ? "phase.finished" : "panel.noSelection")}</h2>
+              <p>{translate(locale, state.winner
+                ? "panel.noSelection.finished"
+                : state.attackedThisTurn.length >= 2 ? "panel.noSelection.attackSpent" : `panel.noSelection.${state.phase}`, {
                 side: localizedSide(locale, state.activeSide)
               })}</p>
             </section>
@@ -1154,32 +1345,33 @@ export default function App() {
             </section>
           )}
 
-          <section className="dispatch-log" aria-live="polite">
-            <h2>{translate(locale, "panel.log")}</h2>
-            <ol>
-              {[...state.log].reverse().slice(0, 5).map((entry) => (
-                <li key={entry.id}>
-                  <i className={`side-mark side-mark--${entry.side ?? state.activeSide}`} />
-                  <span>
-                    {translate(locale, entry.key, {
-                      ...entry.values,
-                      side: localizedSide(locale, entry.side ?? state.activeSide)
-                    })}
-                  </span>
-                </li>
-              ))}
-            </ol>
-          </section>
+          </div>
+          <div className="field-notes">
+            <div ref={dispatchLogRef} id="dispatch-log-anchor" tabIndex={-1} role="group" aria-labelledby="dispatch-log-title">
+              <DispatchLog
+                locale={locale}
+                log={state.log}
+                located={mapLocation?.source === "dispatch" ? mapLocation : undefined}
+                onLocate={(entryId, hexId) => locateOnBoard({ source: "dispatch", entryId, hexId })}
+              />
             </div>
-          </section>
+            <ObjectiveBriefing
+              locale={locale}
+              state={state}
+              locatedHex={mapLocation?.source === "objective" ? mapLocation.hexId : undefined}
+              onLocate={(hexId) => locateOnBoard({ source: "objective", hexId })}
+            />
+          </div>
+            </div>
+          </div>
 
           <GameGuide locale={locale} placement="sidebar" />
 
-          <section className="save-panel" aria-labelledby="save-panel-title">
+          <section ref={savePanelRef} id="save-panel" className="save-panel" tabIndex={-1} aria-labelledby="save-panel-title">
             <div className="save-panel__heading">
               <div>
                 <h2 id="save-panel-title">{translate(locale, "save.title")}</h2>
-                <span>{translate(locale, "save.auto")}</span>
+                <span role="status">{translate(locale, autoSaveAvailable ? "save.auto" : "save.autoFailed")}</span>
               </div>
               <time dateTime={manualSave?.savedAt}>
                 {manualSaveTime
@@ -1225,8 +1417,43 @@ export default function App() {
               })}
             </p>
           </footer>
+          </div>
         </aside>
       </main>
+      <dialog
+        ref={phaseExitDialogRef}
+        className="phase-exit-dialog"
+        aria-labelledby="phase-exit-title"
+        aria-describedby="phase-exit-details"
+        onCancel={(event) => {
+          event.preventDefault();
+          setPhaseExit(null);
+        }}
+      >
+        <h2 id="phase-exit-title">
+          {translate(locale, isMoving
+            ? phaseExit === "endTurn" ? "phase.confirmSkipToEnd" : "phase.confirmEndMovement"
+            : "phase.confirmEndCombat")}
+        </h2>
+        <p id="phase-exit-details">
+          {translate(locale, phaseExit === "enterCombat" ? "phase.confirmCombatHint" : "phase.confirmTurnHint")}
+        </p>
+        <div className="phase-exit-dialog__actions">
+          <button type="button" onClick={() => setPhaseExit(null)}>
+            {translate(locale, isMoving ? "phase.continueMoving" : "phase.continueCombat")}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPhaseExit(null);
+              if (phaseExit === "enterCombat") changePhase("attack");
+              if (phaseExit === "endTurn") endTurn();
+            }}
+          >
+            {translate(locale, phaseExit === "endTurn" ? "turn.confirm" : "phase.enterCombat")}
+          </button>
+        </div>
+      </dialog>
       {state.winner && victoryVisible && (
         <VictoryPanel
           locale={locale}

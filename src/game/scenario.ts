@@ -103,6 +103,7 @@ export const BOARD_CELLS: HexCell[] = Array.from({ length: 9 }, (_, col) => {
 }).flat();
 
 export const BOARD_BY_ID = new Map(BOARD_CELLS.map((cell) => [cell.id, cell]));
+export const OBJECTIVE_CELLS = BOARD_CELLS.filter((cell) => cell.victory);
 
 const statsByKind: Record<UnitKind, UnitStats> = {
   infantry: { attack: 2, range: 2, movement: 2, defense: 6 },

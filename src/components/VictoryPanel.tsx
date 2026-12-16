@@ -39,6 +39,9 @@ export function VictoryPanel({
         onViewBattlefield();
       }}
     >
+      <div className="victory-dialog__art" aria-hidden="true">
+        <img src={`${import.meta.env.BASE_URL}assets/lobositz-dawn.webp`} alt="" />
+      </div>
       <div className="victory-dialog__content">
         <span className="victory-dialog__eyebrow">
           {translate(locale, "victory.eyebrow")}

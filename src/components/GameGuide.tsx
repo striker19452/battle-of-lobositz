@@ -24,6 +24,14 @@ export function GameGuide({ locale, placement }: GameGuideProps) {
 
       <div className="game-guide__body">
         <div className="game-guide__briefing">
+          <div className="game-guide__plate">
+            <img
+              src={`${import.meta.env.BASE_URL}assets/lobositz-field-notes.webp`}
+              alt=""
+              loading="lazy"
+              decoding="async"
+            />
+          </div>
           <section>
             <h3>{translate(locale, "guide.background.title")}</h3>
             <p>{translate(locale, "guide.background.body")}</p>
@@ -33,11 +41,11 @@ export function GameGuide({ locale, placement }: GameGuideProps) {
             <h3>{translate(locale, "guide.objective.title")}</h3>
             <dl className="game-guide__objectives">
               <div>
-                <dt>{translate(locale, "side.prussian")}</dt>
+                <dt><i className="side-mark side-mark--prussian" aria-hidden="true" />{translate(locale, "side.prussian")}</dt>
                 <dd>{translate(locale, "guide.objective.prussian")}</dd>
               </div>
               <div>
-                <dt>{translate(locale, "side.austrian")}</dt>
+                <dt><i className="side-mark side-mark--austrian" aria-hidden="true" />{translate(locale, "side.austrian")}</dt>
                 <dd>{translate(locale, "guide.objective.austrian")}</dd>
               </div>
             </dl>
@@ -49,7 +57,7 @@ export function GameGuide({ locale, placement }: GameGuideProps) {
           <ol>
             {TURN_STEPS.map((step, index) => (
               <li key={step}>
-                <span>{String(index + 1).padStart(2, "0")}</span>
+                <span aria-hidden="true">{index + 1}</span>
                 <div>
                   <strong>{translate(locale, `guide.turn.${step}.title`)}</strong>
                   <p>{translate(locale, `guide.turn.${step}.body`)}</p>

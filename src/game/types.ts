@@ -133,6 +133,7 @@ export interface CombinedAttackValidation {
   key: string;
   lineOfSights: LineOfSightResult[];
   attackFactor: number;
+  rejectedAttackerIndex?: number;
 }
 
 export interface AttackResolution {

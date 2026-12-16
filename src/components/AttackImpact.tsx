@@ -1,10 +1,12 @@
 import { useEffect, useRef } from "react";
-import type { Unit } from "../game/types";
+import type { LineOfSightResult, Unit } from "../game/types";
 
 export interface AttackImpactState {
   phase: "impact" | "fade";
-  kind: "blast" | "saber";
+  kind: "cannon" | "volley" | "saber";
   defender: Unit;
+  effective: boolean;
+  lines: LineOfSightResult[];
   onComplete: () => void;
 }
 
@@ -49,10 +51,12 @@ export function useAttackAnimationCompletion(onComplete?: () => void, staticDura
 
 export function AttackImpact({
   kind,
+  effective,
   rotation,
   onComplete
 }: {
   kind: AttackImpactState["kind"];
+  effective: boolean;
   rotation: number;
   onComplete: () => void;
 }) {
@@ -60,25 +64,21 @@ export function AttackImpact({
   return (
     <g
       ref={impactRef}
-      className={`attack-impact attack-impact--${kind}`}
+      className={`attack-impact attack-impact--${kind}${effective ? "" : " is-ineffective"}`}
       transform={`translate(42 42) rotate(${rotation})`}
       aria-hidden="true"
       pointerEvents="none"
     >
       <g className="attack-impact__motion">
-        {kind === "blast" ? (
+        {kind !== "saber" ? (
           <>
             <g className="attack-impact__smoke">
-              <circle cx="-17" cy="-6" r="15" />
-              <circle cx="1" cy="-16" r="18" />
-              <circle cx="18" cy="-4" r="14" />
-              <circle cx="-2" cy="9" r="18" />
+              <path d="M-31-4Q-37-16-23-21Q-22-34-7-32Q4-41 16-28Q32-31 34-15Q43-8 33 4Q38 15 24 21Q16 31 4 23Q-9 32-20 21Q-36 18-31-4Z" />
+              <path className="attack-impact__smoke-light" d="M-22-7Q-31-21-11-20Q-9-31 4-25Q15-35 23-18Q39-12 23 0Q19 12 6 6Q-4 19-19 11Z" />
             </g>
-            <circle className="attack-impact__wave" r="27" />
-            <g className="attack-impact__flash">
-              <path d="M0-33L7-15 24-24 19-8 36-4 19 4 30 19 12 14 5 34-4 17-22 25-15 8-35 3-18-5-26-22-8-15Z" />
-              <path className="attack-impact__core" d="M0-16L4-6 16-8 9 0 16 8 5 6 0 18-5 6-16 8-8 0-15-9-4-6Z" />
-            </g>
+            <circle className="attack-impact__wave" r="29" />
+            <path className="attack-impact__flash" d="M-34-9-13-5-23-25-6-12 0-32 5-10 26-21 14-4 35 1 12 7 20 24 4 12-4 33-10 11-29 20-16 4Z" />
+            <path className="attack-impact__embers" d="m-30-18-7-4m16-11-3-9m33 9 4-12m20 25 9-4m-3 32 10 3m-28 17 5 10m-39-11-6 6m-22-27-10 2" />
           </>
         ) : (
           <>
@@ -90,7 +90,7 @@ export function AttackImpact({
           </>
         )}
       </g>
-      <circle className="attack-impact__still" r="31" />
+      <path className="attack-impact__still" d="M-31-16V-31H-16M16-31H31V-16M31 16V31H16M-16 31H-31V16" />
     </g>
   );
 }

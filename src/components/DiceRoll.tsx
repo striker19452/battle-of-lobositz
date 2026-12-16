@@ -2,11 +2,6 @@ import type { CSSProperties } from "react";
 import type { Locale } from "../game/types";
 import { translate } from "../i18n";
 
-export interface DiceRollState {
-  phase: "rolling" | "result";
-  value: number;
-}
-
 const FACE_PIPS: Record<number, number[]> = {
   1: [5],
   2: [1, 9],
@@ -46,28 +41,22 @@ function DieFace({ value }: { value: number }) {
 
 export function DiceRoll({
   locale,
-  roll
+  value
 }: {
   locale: Locale;
-  roll: DiceRollState;
+  value: number;
 }) {
-  const rotation = FINAL_ROTATION[roll.value];
+  const rotation = FINAL_ROTATION[value];
   const style = {
     "--die-final-x": rotation.x,
     "--die-final-y": rotation.y
   } as CSSProperties;
-  const isRolling = roll.phase === "rolling";
-
   return (
     <section
-      className={`dice-roll ${isRolling ? "is-rolling" : "is-result"}`}
+      className="dice-roll is-rolling"
       role="status"
       aria-live="polite"
-      aria-label={translate(
-        locale,
-        isRolling ? "dice.ariaRolling" : "dice.ariaResult",
-        { value: roll.value }
-      )}
+      aria-label={translate(locale, "dice.ariaRolling")}
     >
       <div className="die-scene" aria-hidden="true">
         <div className="die-cube" style={style}>
@@ -78,16 +67,8 @@ export function DiceRoll({
       </div>
       <div className="dice-roll__copy">
         <span>{translate(locale, "dice.label")}</span>
-        <strong>
-          {translate(locale, isRolling ? "dice.rolling" : "dice.result", {
-            value: roll.value
-          })}
-        </strong>
-        <small>
-          {isRolling
-            ? translate(locale, "dice.locked")
-            : translate(locale, "dice.resultDetail", { value: roll.value })}
-        </small>
+        <strong>{translate(locale, "dice.rolling")}</strong>
+        <small>{translate(locale, "dice.locked")}</small>
       </div>
     </section>
   );

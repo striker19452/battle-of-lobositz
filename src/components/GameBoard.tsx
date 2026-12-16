@@ -1,28 +1,31 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent
+  type RefObject
 } from "react";
 import {
   MAP_HEIGHT,
   MAP_WIDTH,
+  getNeighborIds,
   hexPolygonPoints
 } from "../game/hex";
-import { BOARD_BY_ID, BOARD_CELLS } from "../game/scenario";
+import { BOARD_BY_ID, BOARD_CELLS, OBJECTIVE_CELLS } from "../game/scenario";
 import type {
   HexId,
   LineOfSightResult,
   Locale,
-  Unit,
-  UnitKind
+  Unit
 } from "../game/types";
 import { translate } from "../i18n";
 import { AttackImpact, useAttackAnimationCompletion, type AttackImpactState } from "./AttackImpact";
+import { ObjectiveFlag } from "./ObjectiveFlag";
+import { UnitGlyph } from "./UnitGlyph";
 
 interface Camera {
   x: number;
@@ -53,7 +56,12 @@ interface PinchStart {
   camera: Camera;
 }
 
+export type MapLocation = { hexId: HexId } & (
+  { source: "objective" } | { source: "dispatch"; entryId: number }
+);
+
 interface GameBoardProps {
+  boardRef?: RefObject<SVGSVGElement | null>;
   locale: Locale;
   units: Unit[];
   unitLayerKey?: number;
@@ -66,8 +74,17 @@ interface GameBoardProps {
   attackImpact?: AttackImpactState | null;
   inspectedHexId: HexId | null;
   guidedHexId?: HexId;
+  mapLocation?: MapLocation;
+  onClearMapLocation?: () => void;
   legalMoves?: ReadonlySet<HexId>;
+  deployment?: {
+    openHexes: ReadonlySet<HexId>;
+    editableHexes: ReadonlySet<HexId>;
+    previewHex: HexId | null;
+    lastHex: HexId | null;
+  };
   legalMovePaths?: ReadonlyMap<HexId, readonly HexId[]>;
+  getMoveStopReasons?: (path: readonly HexId[]) => readonly string[];
   lineOfSights: LineOfSightResult[];
   retreatOrigin: HexId | null;
   retreatDestinations: HexId[];
@@ -76,16 +93,23 @@ interface GameBoardProps {
   pursuitUnitIds: string[];
   selectedPursuitUnitId: string | null;
   helpText?: string;
-  onHexActivate: (id: HexId, keepMovePreview?: boolean) => void;
+  onHexActivate: (id: HexId, keepMovePreview?: boolean, keyboard?: boolean) => void;
 }
 
 const LANDSCAPE_BOARD_QUERY =
   "(hover: hover) and (pointer: fine) and (min-width: 700px), " +
-  "(orientation: landscape) and (min-width: 700px) and (min-height: 500px)";
+  "(orientation: landscape) and (min-width: 440px), " +
+  "(max-width: 400px) and (max-height: 620px)";
 const TAP_DISTANCE = 5;
 const COUNTER_SCALE = 1.42;
 const COUNTER_STEP_DURATION = 190;
-const OBJECTIVE_CELLS = BOARD_CELLS.filter((cell) => cell.victory);
+const NO_SIGHT_LINES: LineOfSightResult[] = [];
+const KEY_DIRECTIONS: Record<string, Point | undefined> = {
+  ArrowUp: { x: 0, y: -1 },
+  ArrowDown: { x: 0, y: 1 },
+  ArrowLeft: { x: -1, y: 0 },
+  ArrowRight: { x: 1, y: 0 }
+};
 
 function counterTransform({ x, y }: Point): string {
   const scaledCenter = 42 * COUNTER_SCALE;
@@ -98,34 +122,79 @@ function pointerHexId(target: EventTarget): HexId | null {
   return id && BOARD_BY_ID.has(id) ? id : null;
 }
 
-function MovePreview({ path, showDestinationBorder = false }: {
+function MovePreview({ path, landscape, forcedStop = false, committed = false }: {
   path: readonly HexId[];
-  showDestinationBorder?: boolean;
+  landscape: boolean;
+  forcedStop?: boolean;
+  committed?: boolean;
 }) {
   const centers = path.map((id) => BOARD_BY_ID.get(id)!.center);
   const points = centers.map(({ x, y }) => `${x},${y}`).join(" ");
-  const destination = centers[centers.length - 1];
+  const destination = centers.at(-1)!;
+  const approach = centers.at(-2);
 
   return (
-    <g className="move-preview" aria-hidden="true" pointerEvents="none">
-      {showDestinationBorder && (
-        <polygon className="move-preview__border" points={hexPolygonPoints(destination)} />
-      )}
+    <g className="move-preview" data-committed={committed || undefined} aria-hidden="true" pointerEvents="none">
+      <polygon className="move-preview__border" points={hexPolygonPoints(destination)} />
       <polyline className="move-preview__outline" points={points} />
       <polyline className="move-preview__line" points={points} />
       {centers.slice(1, -1).map(({ x, y }) => (
-        <circle key={`${x},${y}`} className="move-preview__waypoint" cx={x} cy={y} r="10" />
+        <circle key={`${x},${y}`} className="move-preview__waypoint" cx={x} cy={y} r="8" />
       ))}
-      <circle className="move-preview__destination" cx={destination.x} cy={destination.y} r="17" />
+      {approach && <OrderArrow from={approach} to={destination} progress={0.68} />}
+      <g transform={`translate(${destination.x} ${destination.y}) rotate(${landscape ? -90 : 0})`}>
+        {forcedStop ? (
+          <path className="move-preview__destination" d="M-13-29H13L29-13V13L13 29H-13L-29 13V-13Z" />
+        ) : (
+          <circle className="move-preview__destination" r="29" />
+        )}
+        <text className="move-preview__distance" textAnchor="middle" y="9">{path.length - 1}</text>
+      </g>
     </g>
   );
 }
 
-function prefersLandscapeBoard(): boolean {
+function OrderArrow({ from, to, progress = 0.54 }: {
+  from: Point;
+  to: Point;
+  progress?: number;
+}) {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const angle = Math.atan2(dy, dx) * 180 / Math.PI;
+  return (
+    <path
+      className="board-order__arrow"
+      d="M-9-8 10 0-9 8Z"
+      transform={`translate(${from.x + dx * progress} ${from.y + dy * progress}) rotate(${angle})`}
+    />
+  );
+}
+
+function DecisionRoute({ from, to, kind }: {
+  from: HexId;
+  to: HexId;
+  kind: "retreat" | "pursuit";
+}) {
+  const origin = BOARD_BY_ID.get(from)?.center;
+  const destination = BOARD_BY_ID.get(to)?.center;
+  if (!origin || !destination) return null;
+  const points = `${origin.x},${origin.y} ${destination.x},${destination.y}`;
+  return (
+    <g className={`los-line decision-route decision-route--${kind}`} aria-hidden="true" pointerEvents="none">
+      <polyline className="los-line__casing" points={points} />
+      <polyline className="los-line__signal" points={points} />
+      <OrderArrow from={origin} to={destination} />
+      <circle className="decision-route__end" cx={destination.x} cy={destination.y} r="12" />
+    </g>
+  );
+}
+
+function prefersLandscapeBoard(query: string): boolean {
   return (
     typeof window !== "undefined" &&
     typeof window.matchMedia === "function" &&
-    window.matchMedia(LANDSCAPE_BOARD_QUERY).matches
+    window.matchMedia(query).matches
   );
 }
 
@@ -143,6 +212,23 @@ function getFullCamera(landscape: boolean): Camera {
     width: dimensions.x,
     height: dimensions.y
   };
+}
+
+// A fitted SVG may have blank space along either axis.
+function cameraViewport(rect: DOMRect, camera: Camera) {
+  const scale = Math.min(rect.width / camera.width, rect.height / camera.height);
+  const width = camera.width * scale;
+  const height = camera.height * scale;
+  return {
+    left: rect.left + (rect.width - width) / 2,
+    top: rect.top + (rect.height - height) / 2,
+    width,
+    height
+  };
+}
+
+function cameraPoint({ x, y }: Point, landscape: boolean): Point {
+  return landscape ? { x: MAP_HEIGHT - y, y: x } : { x, y };
 }
 
 function clampCamera(camera: Camera, landscape: boolean): Camera {
@@ -168,55 +254,13 @@ function midpoint(a: Point, b: Point): Point {
   return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 }
 
-function UnitGlyph({ kind }: { kind: UnitKind }) {
-  if (kind === "artillery") {
-    return (
-      <g className="unit-glyph">
-        <circle cx="42" cy="40" r="12" fill="none" stroke="currentColor" strokeWidth="4" />
-        <circle cx="42" cy="40" r="3" />
-        <path d="M20 30h29l17-9 2 5-17 11H20z" />
-      </g>
-    );
-  }
-
-  if (kind === "cavalry" || kind === "lightCavalry") {
-    return (
-      <g className="unit-glyph">
-        <path d="M25 51c2-15 9-25 23-27l8-8 8 3-3 10c7 5 7 14 1 20l-8-5-6 10H35l-3-10z" />
-        <circle cx="41" cy="16" r="5" />
-        <path d="M37 21l7 16M50 27l-8 12" fill="none" stroke="currentColor" strokeWidth="4" />
-      </g>
-    );
-  }
-
-  const count = kind === "lightInfantry" ? 2 : 3;
-  return (
-    <g className="unit-glyph">
-      {Array.from({ length: count }, (_, index) => {
-        const x = 31 + index * 11;
-        return (
-          <g key={x}>
-            <circle cx={x} cy="26" r="5" />
-            <path
-              d={`M${x} 32v22M${x - 6} 39l6-5 6 5M${x} 54l-5 10M${x} 54l5 10`}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="3.4"
-              strokeLinecap="round"
-            />
-          </g>
-        );
-      })}
-    </g>
-  );
-}
-
 function Counter({
   locale,
   unit,
   moved,
   attacked,
   selected,
+  targeted,
   active,
   selectionIndex,
   retreating,
@@ -224,13 +268,15 @@ function Counter({
   pursuitSelected,
   attackImpact,
   moveAnimation,
-  landscape
+  landscape,
+  finishId
 }: {
   locale: Locale;
   unit: Unit;
   moved: boolean;
   attacked: boolean;
   selected: boolean;
+  targeted: boolean;
   active: boolean;
   selectionIndex?: number;
   retreating: boolean;
@@ -239,6 +285,7 @@ function Counter({
   attackImpact: AttackImpactState | null;
   moveAnimation?: CounterMoveAnimation;
   landscape: boolean;
+  finishId: string;
 }) {
   const fading = attackImpact?.phase === "fade";
   const counterRef = useAttackAnimationCompletion(fading ? attackImpact.onComplete : undefined);
@@ -304,6 +351,7 @@ function Counter({
         "counter",
         `counter--${unit.side}`,
         selected ? "is-selected" : "",
+        targeted ? "is-targeted" : "",
         selectionIndex === 1 ? "is-supporting" : "",
         retreating ? "is-retreating" : "",
         pursuitCandidate ? "is-pursuit-candidate" : "",
@@ -323,18 +371,27 @@ function Counter({
       data-attacked={attacked || undefined}
     >
       <g transform={`rotate(${counterRotation} 42 42)`}>
-        <rect className="counter__shadow" x="4" y="5" width="78" height="78" rx="8" />
-        <rect className="counter__body" x="2" y="2" width="78" height="78" rx="7" />
-        <path className="counter__band" d="M2 60h78v20H2z" />
+        <rect className="counter__shadow" x="2" y="7" width="81" height="79" rx="7" />
+        <rect className="counter__body" x="2" y="2" width="78" height="78" rx="6" />
+        <rect x="6" y="6" width="70" height="70" rx="4" fill={`url(#${finishId})`} />
+        <path className="counter__bevel" d="M7 57V11a4 4 0 0 1 4-4h60a4 4 0 0 1 4 4v46" />
+        <path className="counter__ground" d="M13 56h5m5 0h35m5 0h7" />
+        <path className="counter__band" d="M5 61h72v13a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3z" />
+        <path className="counter__dividers" d="M28 65v8m24-8v8" />
         <UnitGlyph kind={unit.kind} />
         {unit.kind === "grenadier" && <text className="counter__badge" x="62" y="20">G</text>}
         {(unit.kind === "lightInfantry" || unit.kind === "lightCavalry") && (
           <text className="counter__badge counter__badge--light" x="62" y="20">L</text>
         )}
-        <text className="counter__defense" x="11" y="18">{unit.stats.defense}</text>
-        <text className="counter__stat" x="12" y="75">{unit.stats.attack}</text>
-        <text className="counter__stat" x="40" y="75" textAnchor="middle">{unit.stats.range}</text>
-        <text className="counter__stat" x="70" y="75" textAnchor="end">{unit.stats.movement}</text>
+        {unit.side === "prussian" ? (
+          <circle className="counter__faction-mark" cx="27" cy="14" r="3.8" />
+        ) : (
+          <path className="counter__faction-mark" d="m27 9 5 5-5 5-5-5z" />
+        )}
+        <text className="counter__defense" x="11" y="20">{unit.stats.defense}</text>
+        <text className="counter__stat" x="17" y="74" textAnchor="middle">{unit.stats.attack}</text>
+        <text className="counter__stat" x="40" y="74" textAnchor="middle">{unit.stats.range}</text>
+        <text className="counter__stat" x="64" y="74" textAnchor="middle">{unit.stats.movement}</text>
         {selectionIndex !== undefined && (
           <g className="counter__selection-index">
             <circle cx="79" cy="42" r="11" />
@@ -365,6 +422,7 @@ function Counter({
       {attackImpact?.phase === "impact" && (
         <AttackImpact
           kind={attackImpact.kind}
+          effective={attackImpact.effective}
           rotation={landscapeRotation}
           onComplete={attackImpact.onComplete}
         />
@@ -374,6 +432,7 @@ function Counter({
 }
 
 export function GameBoard({
+  boardRef,
   locale,
   units,
   unitLayerKey,
@@ -386,8 +445,12 @@ export function GameBoard({
   attackImpact = null,
   inspectedHexId,
   guidedHexId,
+  mapLocation,
+  onClearMapLocation,
   legalMoves,
+  deployment,
   legalMovePaths,
+  getMoveStopReasons,
   lineOfSights,
   retreatOrigin,
   retreatDestinations,
@@ -398,13 +461,16 @@ export function GameBoard({
   helpText,
   onHexActivate
 }: GameBoardProps) {
-  const [landscape, setLandscape] = useState(prefersLandscapeBoard);
+  const [landscape, setLandscape] = useState(() => prefersLandscapeBoard(LANDSCAPE_BOARD_QUERY));
   const [camera, setCamera] = useState<Camera>(() =>
-    getFullCamera(prefersLandscapeBoard())
+    getFullCamera(landscape)
   );
   const [hoveredHexId, setHoveredHexId] = useState<HexId | null>(null);
+  const [focusedHexId, setFocusedHexId] = useState<HexId | null>(null);
+  const [lastFocusedHex, setLastFocusedHex] = useState<HexId | null>(null);
   const [tappedMovePath, setTappedMovePath] = useState<readonly HexId[] | null>(null);
-  const svgRef = useRef<SVGSVGElement>(null);
+  const localSvgRef = useRef<SVGSVGElement>(null);
+  const svgRef = boardRef ?? localSvgRef;
   const pointers = useRef(new Map<number, Point>());
   const dragStart = useRef<DragStart | null>(null);
   const pinchStart = useRef<PinchStart | null>(null);
@@ -443,11 +509,17 @@ export function GameBoard({
     ? units.map((unit) => unit.id === impactDefender.id && !unit.hexId ? impactDefender : unit)
     : units;
   const guidedCell = guidedHexId ? BOARD_BY_ID.get(guidedHexId) : undefined;
+  const locatedCell = mapLocation ? BOARD_BY_ID.get(mapLocation.hexId) : undefined;
+  const dispatchCell = mapLocation?.source === "dispatch" ? locatedCell : undefined;
+  const lastDeploymentCell = deployment?.lastHex ? BOARD_BY_ID.get(deployment.lastHex) : undefined;
+  const keyboardHex = deployment
+    ? legalMoves?.values().next().value ?? deployment.editableHexes.values().next().value
+    : locatedCell?.id ?? lastFocusedHex ?? guidedHexId ??
+      units.find((unit) => unit.side === activeSide && unit.hexId)?.hexId ?? BOARD_CELLS[0]?.id;
 
   useEffect(() => {
     if (!guidedCell) return;
-    const { x, y } = guidedCell.center;
-    const center = landscape ? { x: MAP_HEIGHT - y, y: x } : { x, y };
+    const center = cameraPoint(guidedCell.center, landscape);
     setCamera((current) => {
       const insetX = current.width * 0.08;
       const insetY = current.height * 0.08;
@@ -463,6 +535,24 @@ export function GameBoard({
     });
   }, [guidedCell, landscape]);
 
+  useLayoutEffect(() => {
+    if (!locatedCell) return;
+    const center = cameraPoint(locatedCell.center, landscape);
+    const full = getFullCamera(landscape);
+    setTappedMovePath(null);
+    setHoveredHexId(null);
+    setCamera((current) => {
+      const width = Math.min(current.width, full.width * 0.6);
+      const height = width * full.height / full.width;
+      return clampCamera({
+        x: center.x - width / 2,
+        y: center.y - height / 2,
+        width,
+        height
+      }, landscape);
+    });
+  }, [mapLocation, locatedCell, landscape]);
+
   const blockerSet = useMemo(
     () =>
       new Set(
@@ -475,8 +565,8 @@ export function GameBoard({
 
   const setZoom = useCallback((factor: number, anchor = { x: 0.5, y: 0.5 }) => {
     setCamera((current) => {
-      const width = current.width / factor;
-      const height = current.height / factor;
+      const width = clampCamera({ ...current, width: current.width / factor }, landscape).width;
+      const height = current.height * width / current.width;
       const worldX = current.x + current.width * anchor.x;
       const worldY = current.y + current.height * anchor.y;
       return clampCamera({
@@ -488,11 +578,49 @@ export function GameBoard({
     });
   }, [landscape]);
 
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const zoomWithWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey) return;
+      const viewport = cameraViewport(svg.getBoundingClientRect(), camera);
+      if (viewport.width === 0 || viewport.height === 0) return;
+      event.preventDefault();
+      setHoveredHexId(null);
+      setZoom(Math.exp(-event.deltaY * 0.001), {
+        x: Math.min(1, Math.max(0, (event.clientX - viewport.left) / viewport.width)),
+        y: Math.min(1, Math.max(0, (event.clientY - viewport.top) / viewport.height))
+      });
+    };
+    svg.addEventListener("wheel", zoomWithWheel, { passive: false });
+    return () => svg.removeEventListener("wheel", zoomWithWheel);
+  }, [camera, setZoom, svgRef]);
+
+  function moveKeyboardFocus(id: HexId, direction: Point) {
+    const cell = BOARD_BY_ID.get(id);
+    if (!cell) return;
+    const origin = cameraPoint(cell.center, landscape);
+    let nextId: HexId | null = null;
+    let bestAlignment = 0;
+    for (const neighborId of getNeighborIds(cell, BOARD_BY_ID)) {
+      const center = cameraPoint(BOARD_BY_ID.get(neighborId)!.center, landscape);
+      const x = center.x - origin.x;
+      const y = center.y - origin.y;
+      const alignment = (x * direction.x + y * direction.y) / Math.hypot(x, y);
+      if (alignment > bestAlignment) {
+        bestAlignment = alignment;
+        nextId = neighborId;
+      }
+    }
+    if (nextId) svgRef.current?.querySelector<SVGPolygonElement>(`[data-hex-id="${nextId}"]`)?.focus();
+  }
+
   function eventPoint(event: ReactPointerEvent<SVGSVGElement>): Point {
     return { x: event.clientX, y: event.clientY };
   }
 
   function onPointerDown(event: ReactPointerEvent<SVGSVGElement>) {
+    if (event.button !== 0) return;
     setHoveredHexId(null);
     event.currentTarget.setPointerCapture(event.pointerId);
     const point = eventPoint(event);
@@ -536,6 +664,7 @@ export function GameBoard({
     const rect = event.currentTarget.getBoundingClientRect();
 
     if (activePointers.length === 1 && dragStart.current) {
+      const viewport = cameraViewport(rect, dragStart.current.camera);
       const dx = activePointers[0].x - dragStart.current.pointer.x;
       const dy = activePointers[0].y - dragStart.current.pointer.y;
       if (Math.hypot(dx, dy) > TAP_DISTANCE) {
@@ -546,20 +675,22 @@ export function GameBoard({
       setCamera(
         clampCamera({
           ...dragStart.current.camera,
-          x: dragStart.current.camera.x - (dx / rect.width) * dragStart.current.camera.width,
-          y: dragStart.current.camera.y - (dy / rect.height) * dragStart.current.camera.height
+          x: dragStart.current.camera.x - (dx / viewport.width) * dragStart.current.camera.width,
+          y: dragStart.current.camera.y - (dy / viewport.height) * dragStart.current.camera.height
         }, landscape)
       );
     } else if (activePointers.length === 2 && pinchStart.current) {
+      const viewport = cameraViewport(rect, pinchStart.current.camera);
       const currentDistance = distance(activePointers[0], activePointers[1]);
       const currentMidpoint = midpoint(activePointers[0], activePointers[1]);
       const scale = currentDistance / Math.max(1, pinchStart.current.distance);
-      const width = pinchStart.current.camera.width / scale;
-      const height = pinchStart.current.camera.height / scale;
-      const startRectX = (pinchStart.current.midpoint.x - rect.left) / rect.width;
-      const startRectY = (pinchStart.current.midpoint.y - rect.top) / rect.height;
-      const currentRectX = (currentMidpoint.x - rect.left) / rect.width;
-      const currentRectY = (currentMidpoint.y - rect.top) / rect.height;
+      const startCamera = pinchStart.current.camera;
+      const width = clampCamera({ ...startCamera, width: startCamera.width / scale }, landscape).width;
+      const height = startCamera.height * width / startCamera.width;
+      const startRectX = (pinchStart.current.midpoint.x - viewport.left) / viewport.width;
+      const startRectY = (pinchStart.current.midpoint.y - viewport.top) / viewport.height;
+      const currentRectX = (currentMidpoint.x - viewport.left) / viewport.width;
+      const currentRectY = (currentMidpoint.y - viewport.top) / viewport.height;
       const worldX =
         pinchStart.current.camera.x + pinchStart.current.camera.width * startRectX;
       const worldY =
@@ -575,14 +706,14 @@ export function GameBoard({
     }
   }
 
-  function activateHex(hexId: HexId, touch = false) {
+  function activateHex(hexId: HexId, touch = false, keyboard = false) {
     const path = touch ? legalMovePaths?.get(hexId) : undefined;
     if (path && path !== touchPreview) {
       setTappedMovePath(path);
       return;
     }
     setTappedMovePath(null);
-    onHexActivate(hexId, path !== undefined);
+    onHexActivate(hexId, path !== undefined, keyboard);
   }
 
   function onPointerUp(
@@ -608,29 +739,23 @@ export function GameBoard({
     }
   }
 
-  function onWheel(event: WheelEvent<SVGSVGElement>) {
-    event.preventDefault();
-    setHoveredHexId(null);
-    const rect = event.currentTarget.getBoundingClientRect();
-    setZoom(Math.exp(-event.deltaY * 0.001), {
-      x: (event.clientX - rect.left) / rect.width,
-      y: (event.clientY - rect.top) / rect.height
-    });
-  }
-
-  const renderedLines = lineOfSights.map((lineOfSight) => ({
-    lineOfSight,
-    points: lineOfSight.chosenPath
-      .map((id) => BOARD_BY_ID.get(id)?.center)
-      .filter((point): point is Point => point !== undefined)
-      .map((point) => `${point.x},${point.y}`)
-      .join(" ")
-  }));
+  const firedLines = attackImpact?.phase === "impact" && !retreatOrigin && !pursuitDestination
+    ? attackImpact.lines
+    : NO_SIGHT_LINES;
+  const pursuitOrigin = units.find(({ id }) => id === selectedPursuitUnitId)?.hexId;
   const legalDestinations = legalMovePaths ?? legalMoves;
-  const hoverPreview = hoveredHexId ? legalMovePaths?.get(hoveredHexId) : undefined;
-  const previewPath = hoverPreview ?? touchPreview;
+  const previewHexId = hoveredHexId ?? focusedHexId;
+  const previewPath = touchPreview ?? (previewHexId && legalMovePaths?.get(previewHexId));
+  const routeStopReasons = previewPath ? getMoveStopReasons?.(previewPath) ?? [] : [];
+  const routeUnit = previewPath ? units.find((unit) => unit.hexId === previewPath[0]) : undefined;
+  const routeDistance = previewPath ? previewPath.length - 1 : 0;
+  const previewEnd = previewPath && BOARD_BY_ID.get(previewPath[routeDistance])?.center;
+  const routeSlipAtTop = previewEnd && (landscape ? previewEnd.x : previewEnd.y) > camera.y + camera.height * 0.7;
 
   const fullCamera = getFullCamera(landscape);
+  const counterFinishId = useId();
+  const blockerPatternId = useId();
+  const keyboardHelpId = useId();
   const boardTransform = landscape
     ? `translate(${MAP_HEIGHT} 0) rotate(90)`
     : undefined;
@@ -639,24 +764,52 @@ export function GameBoard({
     <section
       className={`board-frame ${landscape ? "is-landscape" : "is-portrait"}`}
       data-board-orientation={landscape ? "landscape" : "portrait"}
+      data-route-side={routeUnit?.side ?? activeSide}
+      data-deployment={Boolean(deployment) || undefined}
       aria-label={translate(locale, "board.label")}
     >
+      <span className="visually-hidden" id={keyboardHelpId}>{translate(locale, "board.keyboard")}</span>
       <svg
         ref={svgRef}
         className="game-board"
         viewBox={`${camera.x} ${camera.y} ${camera.width} ${camera.height}`}
         preserveAspectRatio="xMidYMid meet"
         role="application"
+        tabIndex={-1}
         aria-label={translate(locale, "board.label")}
+        aria-describedby={keyboardHelpId}
+        onKeyDown={(event) => {
+          if (event.target !== event.currentTarget || !keyboardHex || !KEY_DIRECTIONS[event.key]) return;
+          event.preventDefault();
+          svgRef.current?.querySelector<SVGPolygonElement>(`[data-hex-id="${keyboardHex}"]`)?.focus();
+        }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerLeave={() => setHoveredHexId(null)}
         onPointerUp={onPointerUp}
         onPointerCancel={(event) => onPointerUp(event, false)}
-        onWheel={onWheel}
       >
+        <defs>
+          <linearGradient id={counterFinishId} x2="0" y2="1">
+            <stop stopColor="oklch(0.98 0.028 88)" stopOpacity=".54" />
+            <stop offset=".52" stopColor="oklch(0.98 0.028 88)" stopOpacity=".09" />
+            <stop offset="1" stopColor="oklch(0.26 0.04 80)" stopOpacity=".24" />
+          </linearGradient>
+          <pattern id={blockerPatternId} width="16" height="16" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+            <rect className="hex-blocker__wash" width="16" height="16" />
+            <path className="hex-blocker__hatch" d="M0 0v16" />
+          </pattern>
+        </defs>
         <g className="board-orientation" transform={boardTransform}>
+          <rect
+            className="game-board__mount"
+            width={MAP_WIDTH}
+            height={MAP_HEIGHT}
+            aria-hidden="true"
+            pointerEvents="none"
+          />
           <image
+            className="game-board__map"
             href={`${import.meta.env.BASE_URL}assets/field.webp`}
             width={MAP_WIDTH}
             height={MAP_HEIGHT}
@@ -675,6 +828,10 @@ export function GameBoard({
                 ? pursuitUnitIds.includes(occupyingUnit.id)
                 : false;
               const touchDestination = touchPreview !== null && cell.id === tappedDestination;
+              const movePath = legalMovePaths?.get(cell.id);
+              const deploymentOpen = deployment?.openHexes.has(cell.id);
+              const deploymentEditable = deployment?.editableHexes.has(cell.id);
+              const deploymentLegal = Boolean(deployment && legalMoves?.has(cell.id));
               const classes = [
                 "hex-hit",
                 legalDestinations?.has(cell.id) ? "is-legal" : "",
@@ -703,8 +860,11 @@ export function GameBoard({
               const terrain = cell.terrain
                 .map((kind) => translate(locale, `terrain.${kind}`))
                 .join(", ");
-              const unitActionLabels = occupyingUnit
+              const unitStateLabels = occupyingUnit
                 ? [
+                    occupyingUnit.status === "disordered"
+                      ? translate(locale, "status.disordered")
+                      : null,
                     movedUnitIds.includes(occupyingUnit.id)
                       ? translate(locale, "status.moved")
                       : null,
@@ -718,11 +878,11 @@ export function GameBoard({
                   ? `, ${translate(locale, `side.${occupyingUnit.side}`)} ${translate(
                       locale,
                       `unit.${occupyingUnit.kind}`
-                    )}${unitActionLabels.length > 0 ? `, ${unitActionLabels.join(", ")}` : ""}`
+                    )}${unitStateLabels.length > 0 ? `, ${unitStateLabels.join(", ")}` : ""}`
                   : ""
               }${
                 cell.id === selectedRetreatDestination
-                  ? `, ${translate(locale, "retreat.confirm")}`
+                  ? `, ${translate(locale, "retreat.selected")}`
                   : retreatDestinations.includes(cell.id)
                     ? `, ${translate(locale, "retreat.choose")}`
                     : cell.id === pursuitDestination
@@ -730,8 +890,13 @@ export function GameBoard({
                       : pursuitCandidate
                         ? `, ${translate(locale, "pursuit.choose")}`
                         : ""
-              }${cell.victory ? `, ${translate(locale, "terrain.objective")}` : ""}${
+              }${movePath ? `, ${translate(locale, "board.moveDistance", { count: movePath.length - 1 })}` : ""}${
+                cell.victory ? `, ${translate(locale, "terrain.objective")}` : ""
+              }${
                 cell.id === guidedHexId ? `, ${translate(locale, "onboarding.suggestedHex")}` : ""
+              }${deploymentLegal
+                ? `, ${translate(locale, "setup.placeAt", { hex: cell.id })}`
+                : deploymentEditable ? `, ${translate(locale, "setup.reselectUnit")}` : ""
               }`;
 
               return (
@@ -739,10 +904,14 @@ export function GameBoard({
                   key={cell.id}
                   className={classes}
                   points={hexPolygonPoints(cell.center)}
+                  style={blockerSet.has(cell.id) ? { fill: `url(#${blockerPatternId})` } : undefined}
                   role="button"
-                  tabIndex={0}
+                  tabIndex={cell.id === (deployment && focusedHexId ? focusedHexId : keyboardHex) ? 0 : -1}
                   data-hex-id={cell.id}
                   data-guided={cell.id === guidedHexId || undefined}
+                  data-deployment-open={deploymentOpen || undefined}
+                  data-deployment-editable={deploymentEditable || undefined}
+                  data-deployment-preview={(deployment?.previewHex === cell.id && deploymentLegal) || undefined}
                   aria-label={label}
                   aria-pressed={
                     cell.id === inspectedHexId ||
@@ -750,10 +919,36 @@ export function GameBoard({
                     cell.id === selectedRetreatDestination ||
                     occupyingUnit?.id === selectedPursuitUnitId
                   }
+                  onFocus={(event) => {
+                    if (event.currentTarget.matches(":focus-visible")) {
+                      setHoveredHexId(null);
+                      setFocusedHexId(cell.id);
+                      setLastFocusedHex(cell.id);
+                      const center = cameraPoint(cell.center, landscape);
+                      setCamera((current) => {
+                        const inset = 96;
+                        if (
+                          center.x >= current.x + inset && center.x <= current.x + current.width - inset &&
+                          center.y >= current.y + inset && center.y <= current.y + current.height - inset
+                        ) return current;
+                        return clampCamera({
+                          ...current,
+                          x: center.x - current.width / 2,
+                          y: center.y - current.height / 2
+                        }, landscape);
+                      });
+                    }
+                  }}
+                  onBlur={() => setFocusedHexId(null)}
                   onKeyDown={(event) => {
+                    const direction = KEY_DIRECTIONS[event.key];
+                    if (direction) {
+                      event.preventDefault();
+                      moveKeyboardFocus(cell.id, direction);
+                    }
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
-                      activateHex(cell.id);
+                      activateHex(cell.id, false, true);
                     }
                   }}
                 />
@@ -761,22 +956,80 @@ export function GameBoard({
             })}
           </g>
 
-          {previewPath && <MovePreview path={previewPath} />}
+          {deployment && (
+            <g className="deployment-map-marks" aria-hidden="true" pointerEvents="none">
+              {BOARD_CELLS.filter((cell) => deployment.openHexes.has(cell.id)).map(({ id, center }) => {
+                const available = legalMoves?.has(id);
+                return (
+                  <path
+                    key={id}
+                    data-available={available || undefined}
+                    data-preview={available && (id === deployment.previewHex || id === previewHexId) || undefined}
+                    transform={`translate(${center.x} ${center.y})`}
+                    d={available ? "M0-20 20 0 0 20-20 0ZM0-7 7 0 0 7-7 0Z" : "M-6-19 0-25 6-19M19-6 25 0 19 6M6 19 0 25-6 19M-19 6-25 0-19-6"}
+                  />
+                );
+              })}
+              {lastDeploymentCell && (
+                <polygon data-deployment-last={lastDeploymentCell.id} points={hexPolygonPoints(lastDeploymentCell.center)} />
+              )}
+            </g>
+          )}
+          {!deployment && legalDestinations && legalDestinations.size > 0 && (
+            <g className="move-destinations" data-preview={Boolean(previewPath) || undefined} aria-hidden="true" pointerEvents="none">
+              {BOARD_CELLS.filter((cell) => legalDestinations.has(cell.id) && cell.id !== previewPath?.at(-1)).map(({ id, center }) => (
+                <path key={id} transform={`translate(${center.x} ${center.y})`} d="M0-17 17 0 0 17-17 0ZM0-5 5 0 0 5-5 0Z" />
+              ))}
+            </g>
+          )}
+
+          {previewPath && <MovePreview path={previewPath} landscape={landscape} forcedStop={routeStopReasons.length > 0} />}
           {unitMoveAnimations && [...unitMoveAnimations].map(([unitId, animation]) =>
             animation.keepPreview ? (
-              <MovePreview key={unitId} path={animation.path} showDestinationBorder />
+              <MovePreview key={unitId} path={animation.path} landscape={landscape} committed />
             ) : null
           )}
 
-          {renderedLines.map(({ lineOfSight, points }, index) =>
-            points ? (
-              <polyline
+          {(firedLines.length > 0 ? firedLines : lineOfSights).map((sight, index) => {
+            const centers = sight.chosenPath
+              .map((id) => BOARD_BY_ID.get(id)?.center)
+              .filter((point): point is Point => point !== undefined);
+            const approach = centers.at(-2);
+            const destination = centers.at(-1);
+            if (!approach || !destination) return null;
+            const points = centers.map(({ x, y }) => `${x},${y}`).join(" ");
+            const fired = firedLines.length > 0;
+            return (
+              <g
                 key={`${index}-${points}`}
-                className={`los-line ${lineOfSight.visible ? "is-clear" : "is-blocked"}`}
-                points={points}
+                className={[
+                  "los-line",
+                  sight.visible ? "is-clear" : "is-blocked",
+                  index > 0 ? "is-support" : "",
+                  fired ? "is-fired" : "",
+                  fired && !attackImpact?.effective ? "is-ineffective" : ""
+                ].filter(Boolean).join(" ")}
+                aria-hidden="true"
                 pointerEvents="none"
-              />
-            ) : null
+              >
+                <polyline className="los-line__casing" points={points} />
+                <polyline className="los-line__signal" points={points} />
+                {sight.visible && <OrderArrow from={approach} to={destination} />}
+              </g>
+            );
+          })}
+          {retreatOrigin && selectedRetreatDestination && (
+            <DecisionRoute from={retreatOrigin} to={selectedRetreatDestination} kind="retreat" />
+          )}
+          {pursuitOrigin && pursuitDestination && (
+            <DecisionRoute from={pursuitOrigin} to={pursuitDestination} kind="pursuit" />
+          )}
+
+          {locatedCell && mapLocation?.source === "objective" && (
+            <g className="objective-location" aria-hidden="true" pointerEvents="none">
+              <polygon points={hexPolygonPoints(locatedCell.center)} />
+              <polygon points={hexPolygonPoints(locatedCell.center)} />
+            </g>
           )}
 
           <g
@@ -792,9 +1045,9 @@ export function GameBoard({
                 attacked={attackedUnitIds.includes(unit.id)}
                 selected={
                   selectedUnitIds.includes(unit.id) ||
-                  unit.id === targetUnit?.id ||
                   unit.id === selectedPursuitUnitId
                 }
+                targeted={unit.id === targetUnit?.id}
                 selectionIndex={
                   selectedUnitIds.includes(unit.id)
                     ? selectedUnitIds.indexOf(unit.id)
@@ -807,6 +1060,7 @@ export function GameBoard({
                 moveAnimation={unitMoveAnimations?.get(unit.id)}
                 active={unit.side === activeSide}
                 landscape={landscape}
+                finishId={counterFinishId}
               />
             ))}
           </g>
@@ -816,33 +1070,86 @@ export function GameBoard({
               <polygon points={hexPolygonPoints(guidedCell.center)} />
             </g>
           )}
+          {dispatchCell && (
+            <g
+              className="dispatch-location"
+              data-dispatch-hex={dispatchCell.id}
+              transform={`translate(${dispatchCell.center.x} ${dispatchCell.center.y}) rotate(${landscape ? -90 : 0})`}
+              aria-hidden="true"
+              pointerEvents="none"
+            >
+              <path d="M-72-52v-20h20m104 0h20v20m0 104v20H52m-104 0h-20V52" />
+            </g>
+          )}
           <g aria-hidden="true" pointerEvents="none">
             {OBJECTIVE_CELLS.map((cell) => (
-              <path
+              <g
                 key={cell.id}
                 className="objective-marker"
+                data-objective-hex={cell.id}
                 transform={`translate(${cell.center.x} ${cell.center.y}) rotate(${landscape ? -90 : 0}) translate(0 75)`}
-                d="M-20 15V-15H22L14-6L22 3H-14V15Z"
-              />
+              >
+                <ObjectiveFlag unit={units.find((unit) => unit.hexId === cell.id)} />
+              </g>
             ))}
           </g>
         </g>
       </svg>
 
-      <div className="zoom-controls" aria-label={translate(locale, "board.label")}>
-        <button type="button" onClick={() => setZoom(1.35)} aria-label={translate(locale, "board.zoomIn")}>
+      {dispatchCell && (
+        <div className="dispatch-map-label">
+          <span role="status">{translate(locale, "dispatch.map", { hex: dispatchCell.id })}</span>
+          <button
+            type="button"
+            aria-label={translate(locale, "dispatch.clearMap")}
+            onClick={() => {
+              onClearMapLocation?.();
+              svgRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
+      <div className="zoom-controls" role="group" aria-label={translate(locale, "board.zoom")}>
+        <button type="button" onClick={() => setZoom(1.35)} aria-label={translate(locale, "board.zoomIn")} title={translate(locale, "board.zoomIn")}>
           +
         </button>
-        <button type="button" onClick={() => setZoom(1 / 1.35)} aria-label={translate(locale, "board.zoomOut")}>
+        <button type="button" onClick={() => setZoom(1 / 1.35)} aria-label={translate(locale, "board.zoomOut")} title={translate(locale, "board.zoomOut")}>
           −
         </button>
-        <button type="button" onClick={() => setCamera(fullCamera)} aria-label={translate(locale, "board.fit")}>
+        <button type="button" onClick={() => setCamera(fullCamera)} aria-label={translate(locale, "board.fit")} title={translate(locale, "board.fit")}>
           ⤢
         </button>
       </div>
-      <p className={`board-hint${touchPreview ? " is-confirming-move" : ""}`} aria-live="polite">
-        {touchPreview ? translate(locale, "board.confirmMove") : helpText ?? translate(locale, "board.help")}
-      </p>
+      {previewPath && routeUnit ? (
+        <div
+          className="route-slip"
+          data-edge={routeSlipAtTop ? "top" : "bottom"}
+          aria-live={touchPreview || focusedHexId ? "polite" : "off"}
+        >
+          <span
+            className="route-slip__distance"
+            role="img"
+            aria-label={translate(locale, "board.moveAllowance", { count: routeDistance, total: routeUnit.stats.movement })}
+          >
+            {routeDistance}<i>/{routeUnit.stats.movement}</i>
+          </span>
+          <div className="route-slip__copy">
+            <strong>{translate(locale, "board.route", { from: previewPath[0], to: previewPath.at(-1)! })}</strong>
+            <span>
+              {routeStopReasons.length > 0
+                ? translate(locale, "board.stopReason", {
+                    reasons: routeStopReasons.map((reason) => translate(locale, `terrain.${reason}`)).join(locale === "en" ? ", " : "、")
+                  })
+                : translate(locale, "board.moveDistance", { count: routeDistance })}
+              {touchPreview && ` · ${translate(locale, "board.confirmMove")}`}
+            </span>
+          </div>
+        </div>
+      ) : (
+        <p className="board-hint">{helpText ?? translate(locale, "board.help")}</p>
+      )}
     </section>
   );
 }
